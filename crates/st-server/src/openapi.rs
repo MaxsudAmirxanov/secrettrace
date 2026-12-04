@@ -14,12 +14,15 @@ use crate::routes;
     info(
         title = "SecretTrace API",
         description = "Secrets lifecycle tracking. Plaintext secret values never reach this API: \
-                       clients send `SHA-256(\"secrettrace/v1\\0\" || normalize(value))`.",
-        license(name = "Proprietary")
+                       clients send `SHA-256(\"secrettrace/v2\\0\" || salt || normalize(value))` with the \
+                       installation salt from `GET /api/v1/config`.",
+        license(name = "Apache-2.0", identifier = "Apache-2.0")
     ),
     paths(
         routes::health::healthz,
         routes::health::readyz,
+        routes::config::public,
+        routes::config::ingest,
         routes::auth::login,
         routes::auth::mfa_enroll,
         routes::auth::mfa_verify,

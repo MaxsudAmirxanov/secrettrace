@@ -7,12 +7,14 @@ import { SecretNewPage } from "../pages/SecretNew";
 import { ME, mockApi, renderApp } from "./utils";
 
 const VALUE = "ghp_0123456789abcdefghijABCDEFGHIJ0123";
-const DIGEST = vectors.vectors.find((v) => v.raw === VALUE)?.digest;
+const SALTED = vectors.salted_vectors.find((v) => v.raw === VALUE);
+const CONFIG = { body: { digest_salt: SALTED?.salt } };
 
 describe("secret registration", () => {
   it("sends only the digest and hints, never the value", async () => {
     const calls = mockApi({
       "GET /auth/me": { body: ME },
+      "GET /config": CONFIG,
       "POST /secrets": (c) => ({ status: 201, body: { id: "s1", name: (c.body as { name: string }).name } }),
     });
     renderApp(<SecretNewPage />);
@@ -33,10 +35,11 @@ describe("secret registration", () => {
       name: "gh-deploy",
       type: "token",
       owner: "platform",
-      digest: DIGEST,
+      digest: SALTED?.digest,
       hints: { prefix: "ghp_", suffix: "0123", length: 38 },
       allow_rules: [],
     });
+    expect(SALTED?.digest).toMatch(/^[0-9a-f]{64}$/);
     expect(post?.headers["X-CSRF-Token"]).toBe("csrf-1");
     for (const c of calls) expect(JSON.stringify(c)).not.toContain("0123456789abcdefghij");
   });
@@ -54,7 +57,7 @@ describe("secret registration", () => {
   });
 
   it("clears the value after a conflict", async () => {
-    mockApi({ "GET /auth/me": { body: ME }, "POST /secrets": { status: 409, body: { title: "Conflict", detail: "exists" } } });
+    mockApi({ "GET /auth/me": { body: ME }, "GET /config": CONFIG, "POST /secrets": { status: 409, body: { title: "Conflict", detail: "exists" } } });
     renderApp(<SecretNewPage />);
     const user = userEvent.setup();
     await user.type(await screen.findByLabelText(/^Имя/), "dup");

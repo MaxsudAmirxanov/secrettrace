@@ -12,6 +12,7 @@ pub mod error;
 pub mod extract;
 pub mod findings;
 pub mod ingest;
+pub mod installation;
 pub mod logging;
 pub mod model;
 pub mod openapi;

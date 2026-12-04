@@ -32,7 +32,7 @@ mod url;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use st_core::{Digest, derive_hints, digest_normalized, mask, normalize};
+use st_core::{Digest, DigestSalt, derive_hints, digest_normalized, mask, normalize};
 
 use candidate::Hit;
 pub use candidate::{Candidate, Confidence, Detector, Encoding, Span};
@@ -60,6 +60,9 @@ pub struct Config {
     pub entropy: bool,
     /// Minimum length of a context-free token.
     pub min_entropy_len: usize,
+    /// The installation's digest salt. Must match the server's for matches to be found;
+    /// the default (legacy, unsalted) is for local diagnostics only.
+    pub salt: DigestSalt,
 }
 
 impl Default for Config {
@@ -70,6 +73,7 @@ impl Default for Config {
             max_depth: 3,
             entropy: true,
             min_entropy_len: 16,
+            salt: DigestSalt::LEGACY,
         }
     }
 }
@@ -201,7 +205,7 @@ impl Emitter<'_, '_> {
     /// short, multi-line, malformed PEM) are dropped silently.
     pub fn emit(&mut self, hit: &Hit<'_>, raw: &str) -> bool {
         let Ok(canonical) = normalize(hit.ty, raw) else { return false };
-        let digest = digest_normalized(&canonical);
+        let digest = digest_normalized(&self.ex.config.salt, &canonical);
         let range = self.frame.map(hit.range.clone());
 
         let spans = self.sink.seen.entry(digest).or_default();

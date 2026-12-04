@@ -20,7 +20,7 @@ use chrono::Utc;
 use common::*;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use st_core::{SecretType, prepare};
+use st_core::{DigestSalt, SecretType, prepare};
 use st_server::auth::Role;
 use st_server::schedule::Schedule;
 use st_server::worker::{JobOutcome, OutcomeStatus, Worker, WorkerConfig};
@@ -154,6 +154,7 @@ struct Env {
     worker: Worker,
     data: TmpDir,
     creds: TmpDir,
+    salt: DigestSalt,
 }
 
 async fn setup(pool: &PgPool) -> Env {
@@ -171,12 +172,14 @@ async fn setup_with(pool: &PgPool, tweak: impl FnOnce(&mut WorkerConfig)) -> Env
     let mut cfg = config(&data, &creds);
     tweak(&mut cfg);
     let worker = Worker::new(pool.clone(), pepper, cfg);
-    Env { pool: pool.clone(), app, admin, op, worker, data, creds }
+    let salt = st_server::installation::digest_salt(pool).await.unwrap();
+    assert!(!salt.is_legacy(), "a fresh installation is salted");
+    Env { pool: pool.clone(), app, admin, op, worker, data, creds, salt }
 }
 
 impl Env {
     async fn register(&mut self, name: &str, value: &str, allow_rules: Value) -> String {
-        let (d, hints) = prepare(SecretType::Token, value).unwrap();
+        let (d, hints) = prepare(&self.salt, SecretType::Token, value).unwrap();
         let body = json!({ "name": name, "type": "token", "owner": "platform", "digest": d.to_hex(), "hints": hints,
                            "allow_rules": allow_rules });
         let r = self.op.call(Method::POST, "/api/v1/secrets", Some(body)).await;
@@ -284,8 +287,8 @@ async fn stored_text(pool: &PgPool) -> String {
     parts.into_iter().flatten().collect()
 }
 
-fn digest_hex(value: &str) -> String {
-    prepare(SecretType::Token, value).unwrap().0.to_hex()
+fn digest_hex(salt: &DigestSalt, value: &str) -> String {
+    prepare(salt, SecretType::Token, value).unwrap().0.to_hex()
 }
 
 // ── scanning ────────────────────────────────────────────────────────────────
@@ -379,7 +382,7 @@ async fn scans_history_and_current_state(pool: PgPool) {
     let text = stored_text(&pool).await;
     for v in [&current, &old, &unregistered] {
         assert!(!text.contains(v.as_str()), "plaintext stored");
-        assert!(!text.contains(&digest_hex(v)), "digest stored");
+        assert!(!text.contains(&digest_hex(&env.salt, v)), "digest stored");
     }
     // The queue is empty now.
     assert!(env.worker.run_once().await.unwrap().is_none());
@@ -504,7 +507,7 @@ async fn removed_files_are_no_longer_present_but_api_rows_are_kept(pool: PgPool)
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     assert_eq!(r.body["source_id"], src.as_str(), "same source by (type, uri)");
     let scan = r.body["scan_id"].as_str().unwrap().to_owned();
-    let finding = json!({ "digest": digest_hex(&ci_tok), "path": "ci-only.env", "in_current_state": true,
+    let finding = json!({ "digest": digest_hex(&env.salt, &ci_tok), "path": "ci-only.env", "in_current_state": true,
                           "detector": "known", "rule": "github_token", "confidence": "high" });
     let r = bearer(
         &env.app,

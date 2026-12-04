@@ -239,8 +239,9 @@ secrettrace register … --type private-key --stdin < deploy.pem
 То же через API:
 
 ```sh
-# 1. digest считается локально; значение не покидает машину
-secrettrace digest --type api-key > digest.json
+# 1. digest считается локально; значение не покидает машину. Соль установки публична:
+SALT=$(curl -s https://st.example.com/api/v1/config | jq -r .digest_salt)
+secrettrace digest --type api-key --salt "$SALT" > digest.json
 # 2. регистрация (сессия оператора + X-CSRF-Token)
 POST /api/v1/secrets
 { "name": "prod-aws-deploy", "type": "api_key", "owner": "platform",
@@ -373,9 +374,19 @@ POST /api/v1/sources
 ## CLI: digest секрета без отправки значения
 
 ```sh
-cargo run -p st-cli -- digest --type api-key           # скрытый ввод
-secrettrace digest --type private-key --stdin < key.pem
+cargo run -p st-cli -- digest --type api-key --salt "$SALT"           # скрытый ввод
+secrettrace digest --type private-key --stdin --salt "$SALT" < key.pem
 ```
+
+**Соль установки.** `digest = SHA-256("secrettrace/v2\0" || соль || canonical)`, где соль — 16 случайных
+байт, созданных при первой миграции (`GET /api/v1/config` → `digest_salt`, 32 hex-символа). Соль не секрет,
+но из-за неё словарь digest'ов приходится считать для каждой установки отдельно, а не один раз для всех.
+Digest с чужой солью регистрируется без ошибок, но ни с чем не совпадёт: `register`, веб-интерфейс и
+`scan --server` берут соль у сервера сами (`scan` — через `GET /api/v1/ingest/config` по токену, до чтения
+файлов), у `digest` её нужно передать (`--salt` или `SECRETTRACE_DIGEST_SALT`). Установки, где секреты были
+зарегистрированы до появления соли, остаются на прежнем `SHA-256("secrettrace/v1\0" || canonical)` с пустой
+солью: пересчитать отпечатки без значений нельзя. `extract` и `scan` без `--server` по умолчанию считают
+digest без соли (`--salt` задаёт её для `--show-digests`).
 
 Значение нормализуется и хешируется локально, затем затирается в памяти. На выходе — digest, допустимые
 по политике подсказки и маска, например `AKIA…`. Значение нельзя передать аргументом: argv виден в `ps`
@@ -545,7 +556,9 @@ planted_at?, memo?}` (operator); значение показывается од�
 | `api_key` | адрес «сервиса» и ключ `ak_…` строками для `.env` | кто-то попробовал ключ на этом адресе: `Authorization: Bearer/Basic`, `X-Api-Key`, `?api_key=` |
 
 Ключ `api_key` к тому же регистрируется как секрет (`canary: <имя>`): если скан найдёт его в репозитории,
-логе или на диске, это обычное нарушение. Разложите приманки там, откуда утекают настоящие секреты:
+логе или на диске, это обычное нарушение. Место посадки задаётся allow rules (`allow_rules` в запросе, блок
+«Место посадки» в интерфейсе): скан, нашедший ключ там, подтверждает посадку и не ломает CI, а находка
+в любом другом месте показывает путь утечки ещё до использования ключа. Разложите приманки там, откуда утекают настоящие секреты:
 `.env` и конфиги на ноутбуках, wiki, CI-переменные, бэкапы.
 
 - **Порт-ловушка** edge (`ST_CANARY_PORT`, по умолчанию 8081, только 127.0.0.1) — единственное, что стоит

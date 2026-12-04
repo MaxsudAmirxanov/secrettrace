@@ -44,6 +44,10 @@ pub struct AppState {
     pub ingest: Arc<IngestLimiter>,
     /// Canary tokens; `None` when not configured.
     pub canary: Option<Arc<CanarySettings>>,
+    /// The installation's digest salt, read from the database on first use (it never
+    /// changes after `migrate`).
+    /// Read it through [`AppState::digest_salt`].
+    pub salt_cache: Arc<std::sync::OnceLock<st_core::DigestSalt>>,
 }
 
 impl AppState {
@@ -57,7 +61,20 @@ impl AppState {
             limiters: Arc::new(AuthLimiters::default()),
             ingest: Arc::new(IngestLimiter::default()),
             canary: None,
+            salt_cache: Arc::default(),
         }
+    }
+
+    /// The installation's digest salt (cached after the first read).
+    ///
+    /// # Errors
+    /// The database is unreachable or not migrated.
+    pub async fn digest_salt(&self) -> anyhow::Result<st_core::DigestSalt> {
+        if let Some(salt) = self.salt_cache.get() {
+            return Ok(*salt);
+        }
+        let salt = crate::installation::digest_salt(&self.db).await?;
+        Ok(*self.salt_cache.get_or_init(|| salt))
     }
 
     /// Enable canary tokens.
@@ -86,8 +103,11 @@ pub fn router(state: AppState, limits: HttpLimits) -> Router {
 }
 
 /// The API plus, when `web` is set, the UI on every other `GET` path (see [`crate::web`]).
+// The route table is one flat list on purpose: easier to audit than split builders.
+#[allow(clippy::too_many_lines)]
 pub fn router_with_web(state: AppState, limits: HttpLimits, web: Option<Arc<WebAssets>>) -> Router {
     let api_v1 = Router::new()
+        .route("/config", get(routes::config::public))
         .route("/auth/login", post(routes::auth::login))
         .route("/auth/mfa/enroll", post(routes::auth::mfa_enroll))
         .route("/auth/mfa/verify", post(routes::auth::mfa_verify))
@@ -119,6 +139,7 @@ pub fn router_with_web(state: AppState, limits: HttpLimits, web: Option<Arc<WebA
         .route("/scans", get(routes::scans::list))
         .route("/scans/{id}", get(routes::scans::get))
         .route("/scans/{id}/cancel", post(routes::scans::cancel))
+        .route("/ingest/config", get(routes::config::ingest))
         .route("/ingest/scans", post(routes::ingest::start))
         .route("/ingest/scans/{id}/match", post(routes::ingest::match_digests))
         // 5000 findings do not fit the default 1 MiB; this route alone gets more.

@@ -1,4 +1,4 @@
-import type { Canary, CanaryCreate, CanaryKind } from "../api/types";
+import type { AllowRule, Canary, CanaryCreate, CanaryKind } from "../api/types";
 import type { Tone } from "../components/ui";
 
 /** Display state: a canary that fired stays red until someone looks at it. */
@@ -9,10 +9,17 @@ export function canaryState(c: Pick<Canary, "enabled" | "hit_count">): { label: 
 }
 
 /** Create-form values → request body: trimmed, empty optional fields left out. */
-export function canaryBody(v: { name: string; kind: CanaryKind; plantedAt: string; memo: string }): CanaryCreate {
+export function canaryBody(v: {
+  name: string;
+  kind: CanaryKind;
+  plantedAt: string;
+  memo: string;
+  rules?: AllowRule[];
+}): CanaryCreate {
   const body: CanaryCreate = { name: v.name.trim(), kind: v.kind };
   if (v.plantedAt.trim()) body.planted_at = v.plantedAt.trim();
   if (v.memo.trim()) body.memo = v.memo.trim();
+  if (v.kind === "api_key" && v.rules?.length) body.allow_rules = v.rules;
   return body;
 }
 

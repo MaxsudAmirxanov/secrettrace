@@ -11,14 +11,14 @@ use base64::Engine as _;
 use common::*;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use st_core::{SecretType, prepare};
+use st_core::{DigestSalt, SecretType, prepare};
 use st_server::auth::Role;
 use tower::ServiceExt as _;
 
 const AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 
 fn register_body(name: &str, ty: SecretType, value: &str) -> Value {
-    let (digest, hints) = prepare(ty, value).unwrap();
+    let (digest, hints) = prepare(&DigestSalt::LEGACY, ty, value).unwrap();
     json!({ "name": name, "type": ty, "owner": "platform-team", "digest": digest.to_hex(), "hints": hints })
 }
 
@@ -91,7 +91,7 @@ async fn duplicates_are_rejected_including_older_pepper_versions(pool: PgPool) {
             .unwrap();
     assert_eq!(dup.1["attempted_name"], "b");
     assert!(dup.0.is_some());
-    let digest_hex = prepare(SecretType::ApiKey, AWS_KEY).unwrap().0.to_hex();
+    let digest_hex = prepare(&DigestSalt::LEGACY, SecretType::ApiKey, AWS_KEY).unwrap().0.to_hex();
     assert!(!dup.1.to_string().contains(&digest_hex));
     let same_name = register(&mut op, register_body("a", SecretType::Token, "another-token-value-123")).await;
     assert_eq!(same_name.status, StatusCode::CONFLICT);

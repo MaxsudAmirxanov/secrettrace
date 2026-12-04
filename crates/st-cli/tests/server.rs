@@ -104,7 +104,8 @@ impl Server {
     }
 
     async fn register(&self, name: &str, value: &str, allow_rules: Value) -> Uuid {
-        let (digest, hints) = prepare(SecretType::Token, value).unwrap();
+        let salt = st_server::installation::digest_salt(&self.pool).await.unwrap();
+        let (digest, hints) = prepare(&salt, SecretType::Token, value).unwrap();
         let req: registry::SecretCreate = serde_json::from_value(json!({
             "name": name, "type": "token", "owner": "platform", "digest": digest.to_hex(),
             "hints": hints, "allow_rules": allow_rules,

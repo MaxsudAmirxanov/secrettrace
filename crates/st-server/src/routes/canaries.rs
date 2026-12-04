@@ -18,7 +18,7 @@ use crate::auth::{CurrentUser, FromTrustedProxy, RequestMeta, Role};
 use crate::canary::{self, CANARY_HEADER};
 use crate::error::{ApiError, ApiResult, Problem};
 use crate::extract::{ApiJson, ApiPath};
-use crate::registry::{self, Registered, SecretCreate};
+use crate::registry::{self, AllowRuleIn, Registered, SecretCreate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +81,11 @@ pub struct CanaryCreate {
     #[serde(default)]
     #[schema(max_length = 2000)]
     pub memo: Option<String>,
+    /// `api_key` only: where the key is planted, as allow rules of its registered secret.
+    /// A scan that finds it there confirms the plant instead of raising a violation (and
+    /// breaking that CI job); found anywhere else, it is a violation: the leak path.
+    #[serde(default)]
+    pub allow_rules: Vec<AllowRuleIn>,
 }
 
 /// Returned once: only an HMAC of the token is stored.
@@ -164,14 +169,18 @@ pub async fn create(
         text("name", Some(&req.name), MAX_NAME)?.ok_or_else(|| ApiError::Unprocessable("name is required".into()))?;
     let planted_at = text("planted_at", req.planted_at.as_deref(), 500)?;
     let memo = text("memo", req.memo.as_deref(), 2000)?;
+    if req.kind != CanaryKind::ApiKey && !req.allow_rules.is_empty() {
+        return Err(ApiError::Unprocessable("allow_rules apply to api_key canaries only".into()));
+    }
 
     let token = match req.kind {
         CanaryKind::Url => canary::new_url_token(),
         CanaryKind::ApiKey => canary::new_api_key(),
     };
+    let salt = if req.kind == CanaryKind::ApiKey { Some(state.digest_salt().await?) } else { None };
     let mut tx = state.db.begin().await?;
-    let secret_id = if req.kind == CanaryKind::ApiKey {
-        let (digest, hints) = prepare(SecretType::ApiKey, &token).map_err(anyhow::Error::from)?;
+    let secret_id = if let Some(salt) = salt {
+        let (digest, hints) = prepare(&salt, SecretType::ApiKey, &token).map_err(anyhow::Error::from)?;
         let secret = SecretCreate {
             name: format!("canary: {name}"),
             secret_type: SecretType::ApiKey,
@@ -179,7 +188,7 @@ pub async fn create(
             purpose: Some("Canary token: it is never used legitimately, any location is a leak".into()),
             digest,
             hints,
-            allow_rules: Vec::new(),
+            allow_rules: req.allow_rules.clone(),
             expires_at: None,
         };
         match registry::create(&mut tx, &state.pepper, &secret, user.id, meta.user_event(user.id, "secret.create"))

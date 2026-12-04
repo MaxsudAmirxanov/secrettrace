@@ -1,3 +1,4 @@
+import type { AllowRule } from "../api/types";
 import { describe, expect, it } from "vitest";
 
 import { canaryBody, canaryError, canaryState } from "../lib/canary";
@@ -12,6 +13,9 @@ describe("canary helpers", () => {
 
   it("builds the request body from the form", () => {
     expect(canaryBody({ name: " wiki ", kind: "url", plantedAt: "", memo: " " })).toEqual({ name: "wiki", kind: "url" });
+    const home: AllowRule[] = [{ source_type: "git_repo", uri_pattern: "https://git.example/app", path_pattern: "config/.env" }];
+    expect(canaryBody({ name: "k", kind: "api_key", plantedAt: "", memo: "", rules: home }).allow_rules).toEqual(home);
+    expect(canaryBody({ name: "u", kind: "url", plantedAt: "", memo: "", rules: home }).allow_rules).toBeUndefined();
     expect(canaryBody({ name: "env", kind: "api_key", plantedAt: " laptop ", memo: "m" })).toEqual({
       name: "env",
       kind: "api_key",

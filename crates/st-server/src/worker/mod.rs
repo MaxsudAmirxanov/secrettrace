@@ -559,11 +559,15 @@ impl Worker {
             env.sync_mirror(&mirror).await?;
         }
 
+        let salt = crate::installation::digest_salt(db).await.map_err(|e| {
+            tracing::error!(error = %format!("{e:#}"), "cannot read the digest salt");
+            JobError::retryable("cannot read the installation settings")
+        })?;
         let scanned = {
             let (git_bin, repo_dir, threads, stop) =
                 (cfg.git.clone(), mirror.clone(), cfg.scan_threads, Arc::clone(cancel));
             tokio::task::spawn_blocking(move || {
-                scan::scan_mirror(&git_bin, &repo_dir, &old_tips, max_blob_bytes, threads, &stop)
+                scan::scan_mirror(&git_bin, &repo_dir, &old_tips, max_blob_bytes, salt, threads, &stop)
             })
             .await
             .map_err(|_| JobError::retryable("scan failed"))?

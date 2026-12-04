@@ -8,13 +8,18 @@
 ```
 клиент (браузер / CLI / агент)                       сервер
 canonical = normalize(type, value)
-d = SHA-256("secrettrace/v1\0" || canonical)  ──mTLS──▶  fp = HMAC-SHA256(pepper_v, "secrettrace/fp/v1\0" || d)
+salt = GET /api/v1/config → digest_salt   (16 байт на установку, публичная)
+d = SHA-256("secrettrace/v2\0" || salt || canonical)  ──TLS──▶  fp = HMAC-SHA256(pepper_v, "secrettrace/fp/v1\0" || d)
                                                           lookup (pepper_version, fp) в secrets
 ```
 
 - **Открытое значение не покидает клиента.** Регистрация идёт через `secrettrace digest` или WebCrypto в браузере.
 - **Pepper есть только на сервере** (Docker secret / env; позже Vault Transit). Дамп БД без pepper бесполезен для перебора.
   Pepper не раздаётся агентам: иначе взлом любого хоста вместе с дампом БД дал бы офлайн-перебор слабых паролей.
+- **Соль установки** (`installation.digest_salt`, `migrations/0007_installation.sql`) не секрет: она раздаётся
+  клиентам. Она нужна, чтобы словарь digest'ов нельзя было посчитать один раз для всех установок SecretTrace.
+  Установка, где секреты были зарегистрированы до появления соли, остаётся на `SHA-256("secrettrace/v1\0" ||
+  canonical)` (пустая соль). Рантайм-роль соль только читает: её смена «осиротила» бы все отпечатки.
 - **Остаточный риск:** digest слабого пароля можно подобрать. Поэтому transport только TLS/mTLS, тела `/ingest` не
   логируются, на `/ingest/match` стоят rate-limit и аудит (иначе это оракул «зарегистрирован ли пароль X»).
 - **Версии pepper.** Пересчитать старые отпечатки без значения нельзя, поэтому новые секреты получают текущую версию,

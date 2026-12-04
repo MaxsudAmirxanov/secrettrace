@@ -2,9 +2,10 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SecretTrace API",
-    "description": "Secrets lifecycle tracking. Plaintext secret values never reach this API: clients send `SHA-256(\"secrettrace/v1\\0\" || normalize(value))`.",
+    "description": "Secrets lifecycle tracking. Plaintext secret values never reach this API: clients send `SHA-256(\"secrettrace/v2\\0\" || salt || normalize(value))` with the installation salt from `GET /api/v1/config`.",
     "license": {
-      "name": "Proprietary"
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
     },
     "version": "0.1.0"
   },
@@ -840,6 +841,83 @@
           {
             "csrf": [],
             "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Client configuration (digest salt). Public: the web UI and `secrettrace register` read\nit before computing a digest.",
+        "operationId": "public",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientConfig"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ingest/config": {
+      "get": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "The same configuration for scanners on the ingest listener (mTLS), which only serves\n`/api/v1/ingest/*`. Scope `ingest:profile`; scanners call it before reading files, so a\nwrong token fails fast.",
+        "operationId": "ingest",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientConfig"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Token lacks ingest:profile",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
           }
         ]
       }
@@ -2932,6 +3010,13 @@
           "kind"
         ],
         "properties": {
+          "allow_rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AllowRuleIn"
+            },
+            "description": "`api_key` only: where the key is planted, as allow rules of its registered secret.\nA scan that finds it there confirms the plant instead of raising a violation (and\nbreaking that CI job); found anywhere else, it is a violation: the leak path."
+          },
           "kind": {
             "$ref": "#/components/schemas/CanaryKind"
           },
@@ -3078,6 +3163,19 @@
           }
         },
         "additionalProperties": false
+      },
+      "ClientConfig": {
+        "type": "object",
+        "required": [
+          "digest_salt"
+        ],
+        "properties": {
+          "digest_salt": {
+            "type": "string",
+            "description": "The installation's digest salt: 32 hex characters, or empty for a legacy\ninstallation. Clients compute `SHA-256(\"secrettrace/v2\\0\" || salt || normalize(value))`\n(legacy: `SHA-256(\"secrettrace/v1\\0\" || normalize(value))`). Not a secret.",
+            "example": "9f2c41e07ab35d16c84e2b90f1a7d35e"
+          }
+        }
       },
       "CompletionStatus": {
         "type": "string",

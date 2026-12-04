@@ -181,7 +181,9 @@ async fn api_key_canary_fires_on_use_and_is_a_registered_secret(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(secret, ("canary: deploy-env".to_owned(), "canary".to_owned()));
-    let (digest, _) = prepare(SecretType::ApiKey, &key).unwrap();
+    let salt = state.digest_salt().await.unwrap();
+    assert!(!salt.is_legacy());
+    let (digest, _) = prepare(&salt, SecretType::ApiKey, &key).unwrap();
     let (_, fingerprint) = state.pepper.fingerprint_current(&digest);
     let matched: i64 = sqlx::query_scalar("SELECT count(*) FROM secrets WHERE fingerprint = $1")
         .bind(fingerprint.as_bytes().as_slice())
@@ -224,4 +226,35 @@ async fn without_configuration_canaries_are_off(pool: PgPool) {
     assert!(r.body["detail"].as_str().unwrap().contains("ST_CANARY_KEY"));
     let (status, _) = knock(&app_from(&state, EDGE), "/s/abcdefghijklmnopqrstuvwxyz", &[], true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A planted `api_key` canary found at its home is allowed (no violation, CI stays green);
+/// found anywhere else it is a violation.
+#[sqlx::test(migrator = "st_server::db::MIGRATOR")]
+async fn api_key_canary_home_is_an_allow_rule(pool: PgPool) {
+    let state = canary_state(pool.clone(), true);
+    let app = app_from(&state, ADMIN_NET);
+    let mut op = logged_in(&pool, &app, "op", Role::Operator).await;
+    let home = json!([{ "source_type": "git_repo", "uri_pattern": "https://git.example/infra/app", "path_pattern": "config/.env" }]);
+    let r = op
+        .call(
+            Method::POST,
+            "/api/v1/canaries",
+            Some(json!({ "name": "infra-env", "kind": "api_key", "allow_rules": home })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let secret = r.body["canary"]["secret_id"].as_str().unwrap().to_owned();
+    let detail = op.call(Method::GET, &format!("/api/v1/secrets/{secret}"), None).await;
+    assert_eq!(detail.body["allow_rules"][0]["path_pattern"], "config/.env", "{}", detail.body);
+
+    let url = op
+        .call(Method::POST, "/api/v1/canaries", Some(json!({ "name": "link", "kind": "url", "allow_rules": home })))
+        .await;
+    assert_eq!(url.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", url.body);
+    let bad = json!([{ "environment": "not valid!" }]);
+    let r = op
+        .call(Method::POST, "/api/v1/canaries", Some(json!({ "name": "bad", "kind": "api_key", "allow_rules": bad })))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "rules are validated like a secret's: {}", r.body);
 }

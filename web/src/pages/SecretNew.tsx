@@ -1,9 +1,9 @@
 import { type FormEvent, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
-import { ApiError } from "../api/client";
+import { ApiError, get } from "../api/client";
 import { useCreateSecret } from "../api/hooks";
-import type { AllowRule } from "../api/types";
+import type { AllowRule, ClientConfig } from "../api/types";
 import { AllowRulesEditor, cleanRules, rulesError } from "../components/AllowRulesEditor";
 import { IconEye, IconEyeOff, IconLock } from "../components/icons";
 import { useToast } from "../components/Toast";
@@ -79,10 +79,14 @@ export function SecretNewPage() {
     setBusy(true);
     let prepared;
     try {
-      prepared = await prepare(type, value);
+      // The installation salt is public; it is fetched fresh so a digest never uses a stale one.
+      const config = await get<ClientConfig>("/config");
+      prepared = await prepare(config.digest_salt, type, value);
     } catch (err) {
       setBusy(false);
-      setErrors({ value: err instanceof NormalizeFailure ? NORMALIZE_MESSAGES[err.code] : "Не удалось вычислить digest" });
+      if (err instanceof NormalizeFailure) setErrors({ value: NORMALIZE_MESSAGES[err.code] });
+      else if (err instanceof ApiError) setSubmitError(err);
+      else setErrors({ value: "Не удалось вычислить digest" });
       return;
     }
     // The value is no longer needed: drop it from state before anything is sent.

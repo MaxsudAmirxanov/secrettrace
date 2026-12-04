@@ -9,7 +9,7 @@
 | Актив | Где | Ценность для атакующего | Чем защищён |
 |---|---|---|---|
 | Отпечатки секретов `fp = HMAC(pepper_v, d)` | `secrets.fingerprint` | с pepper — офлайн-перебор слабых паролей | без pepper бесполезны (`crates/st-server/src/crypto/pepper.rs`) |
-| Client digest `d = SHA-256(domain ‖ canonical)` | только в полёте: CLI/браузер → `/secrets`, `/ingest/*/match` | перебор слабых паролей без pepper | TLS, тела ingest не логируются, CLI печатает digest только по `--show-digests` |
+| Client digest `d = SHA-256(domain ‖ salt ‖ canonical)` | только в полёте: CLI/браузер → `/secrets`, `/ingest/*/match` | перебор слабых паролей без pepper | TLS, тела ingest не логируются, CLI печатает digest только по `--show-digests`; публичная соль установки (`migrations/0007_installation.sql`) не даёт предвычислить один словарь для всех установок, но от целевого перебора слабого пароля не защищает |
 | Pepper (`ST_PEPPER_KEYS`) | Docker secret у `server`, `worker`, `migrate` | вместе с дампом — офлайн-перебор | только в файлах `deploy/secrets` (0700 каталог), не в БД и не у агентов |
 | Data key (`ST_DATA_KEY`) | Docker secret у `server`, `migrate` | расшифровка TOTP seed → обход MFA | AES-256-GCM, id пользователя — AD (`crypto/aead.rs`); у воркера ключа нет |
 | Hints (префикс, суффикс 4, длина) | `secrets.hint_*` | сужение перебора | политика `st-core/src/hints.rs` + CHECK в `migrations/0001_core.sql`; у паролей и строк подключения подсказок нет |

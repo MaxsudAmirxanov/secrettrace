@@ -49,7 +49,7 @@ fn spec_covers_routes_and_security() {
 
     // Every operation except the public ones declares security; every session mutation needs
     // CSRF. Token-authenticated (machine) operations carry no cookie and need no CSRF.
-    let public = ["/healthz", "/readyz", "/api/v1/auth/login"];
+    let public = ["/healthz", "/readyz", "/api/v1/config", "/api/v1/auth/login"];
     for (path, item) in paths {
         for (method, op) in item.as_object().unwrap() {
             if public.contains(&path.as_str()) {

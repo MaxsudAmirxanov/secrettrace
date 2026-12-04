@@ -13,7 +13,7 @@ use base64::Engine as _;
 use common::*;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use st_core::{SecretType, prepare};
+use st_core::{DigestSalt, SecretType, prepare};
 use st_server::app::IngestLimits;
 use st_server::auth::Role;
 use uuid::Uuid;
@@ -42,7 +42,7 @@ impl Gen {
 }
 
 fn digest(ty: SecretType, value: &str) -> String {
-    prepare(ty, value).unwrap().0.to_hex()
+    prepare(&DigestSalt::LEGACY, ty, value).unwrap().0.to_hex()
 }
 
 /// A registered secret: its id, name and client-side digest.
@@ -66,7 +66,7 @@ async fn setup(pool: &PgPool, app: Router) -> Env {
 
 impl Env {
     async fn register(&mut self, name: &str, ty: SecretType, value: &str, allow_rules: Value) -> Registered {
-        let (d, hints) = prepare(ty, value).unwrap();
+        let (d, hints) = prepare(&DigestSalt::LEGACY, ty, value).unwrap();
         let body = json!({ "name": name, "type": ty, "owner": "platform", "digest": d.to_hex(), "hints": hints,
                            "allow_rules": allow_rules });
         let r = self.op.call(Method::POST, "/api/v1/secrets", Some(body)).await;
@@ -924,4 +924,29 @@ async fn validation_errors_do_not_echo_input(pool: PgPool) {
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {}", r.body);
         assert!(!r.body.to_string().contains(marker), "422 echoes input: {}", r.body);
     }
+}
+
+// ── client configuration (digest salt) ──────────────────────────────────────
+
+#[sqlx::test(migrator = "st_server::db::MIGRATOR")]
+async fn config_serves_the_installation_salt(pool: PgPool) {
+    let app = router(state(pool.clone()));
+    let mut env = setup(&pool, app.clone()).await;
+    let salt = st_server::installation::digest_salt(&pool).await.unwrap();
+    assert!(!salt.is_legacy(), "a fresh installation gets a salt");
+
+    // Public on the UI listener: the browser and `register` need it before signing in.
+    let public = bearer(&app, Method::GET, "/api/v1/config", None, None).await;
+    assert_eq!(public.status, StatusCode::OK, "{}", public.body);
+    assert_eq!(public.body, json!({ "digest_salt": salt.to_hex() }));
+
+    // Token-only on the ingest path, scope ingest:profile.
+    let path = "/api/v1/ingest/config";
+    assert_eq!(bearer(&app, Method::GET, path, None, None).await.status, StatusCode::UNAUTHORIZED);
+    let (matcher, _) = env.token("matcher", &["ingest:match"]).await;
+    assert_eq!(bearer(&app, Method::GET, path, Some(&matcher), None).await.status, StatusCode::FORBIDDEN);
+    let (ci, _) = env.token("ci", ALL_SCOPES).await;
+    let r = bearer(&app, Method::GET, path, Some(&ci), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body, public.body);
 }

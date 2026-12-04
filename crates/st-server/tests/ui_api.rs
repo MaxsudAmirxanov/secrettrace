@@ -14,14 +14,14 @@ use common::*;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use st_core::{SecretType, prepare};
+use st_core::{DigestSalt, SecretType, prepare};
 use st_server::auth::Role;
 use st_server::web::WebAssets;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
 async fn register(c: &mut Client, name: &str, ty: SecretType, value: &str) -> String {
-    let (digest, hints) = prepare(ty, value).unwrap();
+    let (digest, hints) = prepare(&DigestSalt::LEGACY, ty, value).unwrap();
     let body = json!({ "name": name, "type": ty, "owner": "platform", "digest": digest, "hints": hints });
     let r = c.call(Method::POST, "/api/v1/secrets", Some(body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);

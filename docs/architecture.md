@@ -202,7 +202,7 @@ d = SHA-256("secrettrace/v2\0" || salt || canonical)  ──TLS──▶  fp = H
   удаление старых правил обнуляет `allow_rule_id` через `ON DELETE SET NULL`, но `is_allowed` пересчитать
   может только код.
 - **Аудит**: `ingest.scan_start`, `ingest.match`, `ingest.findings`, `ingest.scan_complete` от имени токена;
-  в деталях только счётчики и id. Алерты на новые нарушения — этап 10.
+  в деталях только счётчики и id. Новые нарушения поднимают алерт `secret.violation` (§ 8c).
 - **Клиент — CLI** (`scan … --server`, `ureq` + rustls). Находки строятся так же, как у воркера (пути из `HEAD`
   с `in_current_state`, путь из истории, коммит появления через `locate` только для совпавших blob'ов), дерево
   `HEAD` читается всегда, поэтому скан полный. URI по умолчанию — `origin` без userinfo/query/fragment.
@@ -249,8 +249,9 @@ d = SHA-256("secrettrace/v2\0" || salt || canonical)  ──TLS──▶  fp = H
 - **Виды.** `url` — ссылка `<ST_CANARY_BASE_URL>/<слово>/<токен>`, токен — 26 символов base32 (130 бит,
   годится и как DNS-метка для будущего DNS-канарейки). `api_key` — `ak_` + 40 символов base32 (200 бит)
   вместе с адресом «сервиса» `<base>/v1`, выдаётся строками для `.env`. Ключ `api_key` дополнительно
-  регистрируется как секрет (`canary: <имя>`, владелец `canary`, без allow-правил): скан, нашедший его
-  где угодно, сообщает нарушение обычным путём.
+  регистрируется как секрет (`canary: <имя>`, владелец `canary`): скан, нашедший его, сообщает нарушение
+  обычным путём. Место посадки задаётся `allow_rules` при создании (этап 16): находка там подтверждает посадку,
+  в любом другом месте — нарушение и алерт `secret.violation` уровня critical.
 - **Хранение.** Значение показывается один раз. В БД — только `HMAC-SHA256(ST_CANARY_KEY, "secrettrace/canary/v1\0"
   || токен)`: дамп без ключа не скажет, какие из найденных ключей — приманки (у `api_key` в реестре лежит
   обычный отпечаток с pepper, как у любого секрета).
@@ -260,15 +261,43 @@ d = SHA-256("secrettrace/v2\0" || salt || canonical)  ──TLS──▶  fp = H
   ищутся в сегментах пути (без расширения), значениях query, `Authorization` (Bearer/Token/Basic), `X-Api-Key`,
   `Api-Key`, `X-Auth-Token`, `Apikey`; HMAC считается только для токенов правильной формы, не больше 16 на запрос.
 - **Ответ** всегда один: `404 Not Found`, `no-store` — попавший не узнает, что сработала ловушка.
-  Превышение `limit_req` (10 запросов/с с адреса) тоже 404.
+  Превышение `limit_req` (10 запросов/с с адреса) тоже 404. И по времени тоже: до ответа сервер только ищет
+  токены (один `SELECT` по индексу без блокировок, одинаковый для попадания и промаха), а запись срабатывания
+  (блокировка строки, счётчик, `canary_hits`, алерт) идёт в фоне после ответа (`canary::Recorder`, не больше
+  64 одновременно; сверх этого срабатывание только логируется — алерт к тому моменту уже открыт).
 - **Что пишется.** Счётчик и `last_hit_at` — всегда; строка `canary_hits` (IP, метод, host, путь с `{token}`
   вместо токена, User-Agent, где найден) — не больше 10 в минуту и 10 000 всего на приманку; алерт
   `canary.triggered` (critical, `dedup_key = canary:<id>`, повторы увеличивают `occurrences`); `warn` в лог.
   Выключенная приманка запросы игнорирует. Лог edge пишет `$uri` (`/_canary`), а не исходный путь с токеном.
-- **Ограничения.** Доставки алертов пока нет (этап 10): срабатывание видно в UI, в таблице `alerts` и в логе
-  сервера. Listener — обычный HTTP: для HTTPS снаружи нужен публично доверенный сертификат (свой CA у атакующего
+- **Ограничения.** Срабатывание видно в UI ловушки, в `GET /api/v1/alerts` и в логе сервера; доставку делает
+  `notify` (§ 8c). Listener — обычный HTTP: для HTTPS снаружи нужен публично доверенный сертификат (свой CA у атакующего
   не пройдёт проверку, и запрос не дойдёт). Ссылку не «откроет» почтовый сканер без перехода — это свойство всех
   URL-канареек; DNS-канарейка (срабатывает уже на резолве) — следующий шаг.
+
+## 8c. Алерты и уведомления (этап 10)
+
+- **Правила.** `canary.triggered` (critical) — срабатывание ловушки, `dedup_key = canary:<id>`.
+  `secret.violation` — новое место секрета вне allow-правил (`high`, `critical` для ключа ловушки),
+  `dedup_key = violation:<secret_id>`; пишется в той же транзакции, что и `locations`, только для новых мест
+  (повторная находка того же места алерт не трогает). Один открытый (или подтверждённый) алерт на ключ:
+  повторы увеличивают `occurrences` и обновляют контекст (место, источник; ни значений, ни digest'ов). Закрытый
+  алерт не переоткрывается: следующее событие открывает новый.
+- **API.** `GET /api/v1/alerts` (viewer+, фильтры `status`, `rule`, `secret_id`), `PATCH /api/v1/alerts/{id}`
+  (operator+): `acknowledged`, `resolved`, `false_positive`; аудит `alert.update`.
+- **Доставка** — отдельная команда `secrettrace-server notify` (сервис `notifier` в compose): только роль
+  `st_app` и исходящий HTTPS, без pepper, data key и ключа ловушек. Каналы — из окружения (URL и chat id,
+  секреты — Docker secrets), а не из БД: кто может писать в БД или API, не перенаправит алерты на свой адрес.
+  Состояние — `alert_deliveries (alert_id, channel)`: `delivered_occurrences`, `delivered_at`, `attempts`,
+  `retry_at`, `last_error` (фиксированная категория: `timeout`, `http_500`…, никогда URL, токен или тело
+  ответа). Алерт к отправке: `open`, не ниже `ST_NOTIFY_MIN_SEVERITY`, есть новые `occurrences`, последняя
+  доставка старше `ST_NOTIFY_REPEAT_SECS` (поток срабатываний — одно сообщение со счётчиком за интервал),
+  изменён за последние сутки. Захват — `INSERT … ON CONFLICT DO UPDATE SET retry_at = now() + 120 s WHERE
+  retry_at <= now()`: два notifier'а не отправят одно и то же. Ошибка — повтор с экспоненциальной паузой до часа.
+- **Webhook**: `POST` JSON с алертом и его контекстом; `X-SecretTrace-Timestamp`, `X-SecretTrace-Delivery`,
+  `X-SecretTrace-Signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>`. Только https (http — явным
+  `ST_NOTIFY_WEBHOOK_ALLOW_HTTP`), без перехода по редиректам.
+- **Telegram**: `sendMessage` в заданный чат, обычный текст: правило, уровень, имя секрета или ловушки,
+  счётчики и ссылка на UI (`ST_PUBLIC_URL`). Ни репозиториев, ни путей, ни IP и User-Agent: это сторонний сервис.
 
 ## 9. Воркер
 
@@ -373,7 +402,7 @@ forbidden|not-found|conflict|validation|rate-limited|payload-too-large|unsupport
 
 ## 12. Схема БД
 См. `migrations/0001_core.sql` … `0006_canaries.sql`: `users`, `sessions`, `api_tokens`, `secrets`, `secret_allow_rules`, `sources`,
-`scan_jobs`, `locations`, `alerts`, `notification_channels`, `alert_deliveries` (outbox), `audit_log`, `canaries`, `canary_hits`.
+`scan_jobs`, `locations`, `alerts`, `alert_deliveries` (состояние доставки по каналам, 0008), `audit_log`, `canaries`, `canary_hits`, `installation`.
 
 ## 13. План MVP
 
@@ -389,7 +418,7 @@ forbidden|not-found|conflict|validation|rate-limited|payload-too-large|unsupport
 | 7 | Источники-плагины: filesystem, git (уникальные blob'ы + `--find-object`) | ✅ |
 | 8 | Ingest: scan-profile / match / findings, матчинг, upsert locations, allow-rules, rate-limit; пересчёт `is_allowed` у найденных мест при изменении allow-rules | ✅ |
 | 9 | Воркер: очередь, планировщик, клонирование по `credential_ref`; API источников и сканов | ✅ |
-| 10 | Алерты: правила, дедупликация, outbox, Telegram и webhook (HMAC-подпись) | |
+| 10 | Алерты: правила (`canary.triggered`, `secret.violation`), дедупликация, API, доставка в Telegram и webhook (HMAC-подпись) (§ 8c) | ✅ |
 | 11 | CLI: `register`, `scan git/fs`, exit codes, примеры для GitHub Actions и GitLab CI | ✅ |
 | 12 | Web UI (React + TS): логин и MFA, обзор, находки, секреты, источники, сканы, токены, пользователи, аудит | ✅ |
 | 13 | nginx: TLS, mTLS на :8443, PKI-скрипты, привязка CN к токену | ✅ |

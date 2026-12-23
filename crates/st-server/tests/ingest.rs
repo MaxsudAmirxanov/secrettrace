@@ -13,7 +13,7 @@ use base64::Engine as _;
 use common::*;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use st_core::{SecretType, prepare};
+use st_core::{DigestSalt, SecretType, prepare};
 use st_server::app::IngestLimits;
 use st_server::auth::Role;
 use uuid::Uuid;
@@ -42,7 +42,7 @@ impl Gen {
 }
 
 fn digest(ty: SecretType, value: &str) -> String {
-    prepare(ty, value).unwrap().0.to_hex()
+    prepare(&DigestSalt::LEGACY, ty, value).unwrap().0.to_hex()
 }
 
 /// A registered secret: its id, name and client-side digest.
@@ -66,7 +66,7 @@ async fn setup(pool: &PgPool, app: Router) -> Env {
 
 impl Env {
     async fn register(&mut self, name: &str, ty: SecretType, value: &str, allow_rules: Value) -> Registered {
-        let (d, hints) = prepare(ty, value).unwrap();
+        let (d, hints) = prepare(&DigestSalt::LEGACY, ty, value).unwrap();
         let body = json!({ "name": name, "type": ty, "owner": "platform", "digest": d.to_hex(), "hints": hints,
                            "allow_rules": allow_rules });
         let r = self.op.call(Method::POST, "/api/v1/secrets", Some(body)).await;
@@ -769,6 +769,7 @@ async fn findings_share_the_match_budgets(pool: PgPool) {
 #[sqlx::test(migrator = "st_server::db::MIGRATOR")]
 async fn credential_bypass_uris_are_rejected(pool: PgPool) {
     // R2: variants of "credentials in the URI" that a naive `://userinfo@` check misses.
+    // The marker is not hex, so a random UUID in an audit row can never contain it.
     let mut env = setup(&pool, router(state(pool.clone()))).await;
     let (token, _) = env.token("agent", ALL_SCOPES).await;
     let rejected = [
@@ -777,10 +778,10 @@ async fn credential_bypass_uris_are_rejected(pool: PgPool) {
         "https:/u:p@h/r",
         "HTTPS://u:p@h/r",
         "user:pass@host/repo",
-        "https://gitlab/x?private_token=abc",
-        "https://h/x#access_token=abc",
-        "https://h/x?Password=abc",
-        "https://h/x?a=1&api_key=abc",
+        "https://gitlab/x?private_token=xyzzy",
+        "https://h/x#access_token=xyzzy",
+        "https://h/x?Password=xyzzy",
+        "https://h/x?a=1&api_key=xyzzy",
         r"https://h\u@x/r",
         // Any userinfo after `://` is refused, even without a password (contract §1).
         "ssh://git@h/org/repo.git",
@@ -788,7 +789,7 @@ async fn credential_bypass_uris_are_rejected(pool: PgPool) {
     for uri in rejected {
         let r = env.start(&token, uri, None, false).await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {}", r.body);
-        assert!(!r.body.to_string().contains("abc"), "error echoes the URI: {}", r.body);
+        assert!(!r.body.to_string().contains("xyzzy"), "error echoes the URI: {}", r.body);
     }
     for uri in ["git@github.com:org/repo.git", "https://h/repo?ref=main"] {
         let r = env.start(&token, uri, None, false).await;
@@ -801,7 +802,7 @@ async fn credential_bypass_uris_are_rejected(pool: PgPool) {
         .await
         .unwrap();
     for row in &audit {
-        assert!(!row.contains("abc") && !row.contains("u:p@") && !row.contains("pass@"), "{row}");
+        assert!(!row.contains("xyzzy") && !row.contains("u:p@") && !row.contains("pass@"), "{row}");
     }
 }
 
@@ -924,4 +925,29 @@ async fn validation_errors_do_not_echo_input(pool: PgPool) {
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {}", r.body);
         assert!(!r.body.to_string().contains(marker), "422 echoes input: {}", r.body);
     }
+}
+
+// ── client configuration (digest salt) ──────────────────────────────────────
+
+#[sqlx::test(migrator = "st_server::db::MIGRATOR")]
+async fn config_serves_the_installation_salt(pool: PgPool) {
+    let app = router(state(pool.clone()));
+    let mut env = setup(&pool, app.clone()).await;
+    let salt = st_server::installation::digest_salt(&pool).await.unwrap();
+    assert!(!salt.is_legacy(), "a fresh installation gets a salt");
+
+    // Public on the UI listener: the browser and `register` need it before signing in.
+    let public = bearer(&app, Method::GET, "/api/v1/config", None, None).await;
+    assert_eq!(public.status, StatusCode::OK, "{}", public.body);
+    assert_eq!(public.body, json!({ "digest_salt": salt.to_hex() }));
+
+    // Token-only on the ingest path, scope ingest:profile.
+    let path = "/api/v1/ingest/config";
+    assert_eq!(bearer(&app, Method::GET, path, None, None).await.status, StatusCode::UNAUTHORIZED);
+    let (matcher, _) = env.token("matcher", &["ingest:match"]).await;
+    assert_eq!(bearer(&app, Method::GET, path, Some(&matcher), None).await.status, StatusCode::FORBIDDEN);
+    let (ci, _) = env.token("ci", ALL_SCOPES).await;
+    let r = bearer(&app, Method::GET, path, Some(&ci), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body, public.body);
 }

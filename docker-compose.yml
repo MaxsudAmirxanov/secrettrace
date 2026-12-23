@@ -144,6 +144,32 @@ services:
     networks: [db, egress]
     restart: unless-stopped
 
+  notifier:
+    <<: *hardening
+    image: secrettrace-server:${ST_IMAGE_TAG:-dev}
+    command: ["notify"]
+    environment:
+      ST_DATABASE_URL_FILE: /run/secrets/app_database_url
+      ST_LOG_FORMAT: json
+      # Alerts to a webhook and/or Telegram (see README, "Notifications"). Without either the
+      # notifier idles. The signing key and the bot token are Docker secrets: create the files
+      # in deploy/secrets/ and uncomment the matching lines here and under `secrets:` below.
+      ST_NOTIFY_WEBHOOK_URL: ${ST_NOTIFY_WEBHOOK_URL:-}
+      # ST_NOTIFY_WEBHOOK_SECRET_FILE: /run/secrets/notify_webhook_secret
+      ST_NOTIFY_TELEGRAM_CHAT_ID: ${ST_NOTIFY_TELEGRAM_CHAT_ID:-}
+      # ST_NOTIFY_TELEGRAM_BOT_TOKEN_FILE: /run/secrets/notify_telegram_bot_token
+      ST_NOTIFY_MIN_SEVERITY: ${ST_NOTIFY_MIN_SEVERITY:-high}
+      ST_PUBLIC_URL: ${ST_PUBLIC_URL:-}
+    # No pepper, data key or canary key: the notifier only reads alerts and sends them out.
+    secrets:
+      - app_database_url
+      # - notify_webhook_secret
+      # - notify_telegram_bot_token
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    networks: [db, egress]
+    restart: unless-stopped
+
 secrets:
   postgres_password:  { file: "${ST_SECRETS_DIR:-./deploy/secrets}/postgres_password" }
   owner_db_password:  { file: "${ST_SECRETS_DIR:-./deploy/secrets}/owner_db_password" }
@@ -153,6 +179,8 @@ secrets:
   pepper_keys:        { file: "${ST_SECRETS_DIR:-./deploy/secrets}/pepper_keys" }
   data_key:           { file: "${ST_SECRETS_DIR:-./deploy/secrets}/data_key" }
   canary_key:         { file: "${ST_SECRETS_DIR:-./deploy/secrets}/canary_key" }
+  # notify_webhook_secret:     { file: "${ST_SECRETS_DIR:-./deploy/secrets}/notify_webhook_secret" }
+  # notify_telegram_bot_token: { file: "${ST_SECRETS_DIR:-./deploy/secrets}/notify_telegram_bot_token" }
 
 volumes:
   pgdata:
@@ -168,5 +196,5 @@ networks:
     ipam:
       config:
         - subnet: ${ST_EDGE_SUBNET:-10.213.0.0/24}
-  # Outbound access for the worker (git hosts).
+  # Outbound access for the worker (git hosts) and the notifier (webhook, Telegram).
   egress:

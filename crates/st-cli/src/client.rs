@@ -147,13 +147,23 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(';').next())
             .map(str::to_owned);
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE_BYTES)
-            .read_json::<T>()
-            .map_err(|e| ApiError { status: None, message: format!("unexpected response from the server: {e}") })?;
+        let body = decode(&mut response)?;
         Ok(Reply { body, set_cookie })
+    }
+
+    /// `GET {base}/api/v1{path}`; a 2xx JSON response is decoded.
+    pub fn get<T: DeserializeOwned>(&self, path: &str, auth: Auth<'_>) -> Result<T, ApiError> {
+        let url = format!("{}/api/v1{path}", self.base);
+        let mut response = self.retrying(|| {
+            let mut req = self.agent.get(&url).header("accept", "application/json");
+            match auth {
+                Auth::None => {}
+                Auth::Bearer(token) => req = req.header("authorization", format!("Bearer {token}")),
+                Auth::Session { cookie, csrf } => req = req.header("cookie", cookie).header("x-csrf-token", csrf),
+            }
+            req.call()
+        })?;
+        decode(&mut response)
     }
 
     /// `POST` without a body whose response body is ignored (`204`, logout).
@@ -168,20 +178,29 @@ impl Client {
             .transpose()
             .map_err(|e| ApiError { status: None, message: format!("cannot encode request: {e}") })?
             .map(Zeroizing::new);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
+        self.retrying(|| {
             let mut req = self.agent.post(&url).header("accept", "application/json");
             match auth {
                 Auth::None => {}
                 Auth::Bearer(token) => req = req.header("authorization", format!("Bearer {token}")),
                 Auth::Session { cookie, csrf } => req = req.header("cookie", cookie).header("x-csrf-token", csrf),
             }
-            let result = match &json {
+            match &json {
                 Some(bytes) => req.header("content-type", "application/json").send(&bytes[..]),
                 None => req.send_empty(),
-            };
-            let retry = match result {
+            }
+        })
+    }
+
+    /// Run one request, retrying connection failures and 502/503 a few times.
+    fn retrying(
+        &self,
+        mut request: impl FnMut() -> Result<Response<Body>, ureq::Error>,
+    ) -> Result<Response<Body>, ApiError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let retry = match request() {
                 Ok(response) if response.status().is_success() => return Ok(response),
                 Ok(response)
                     if matches!(response.status(), StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE) =>
@@ -200,6 +219,16 @@ impl Client {
             std::thread::sleep(wait);
         }
     }
+}
+
+/// Decode a JSON response body (size-limited).
+fn decode<T: DeserializeOwned>(response: &mut Response<Body>) -> Result<T, ApiError> {
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
+        .read_json::<T>()
+        .map_err(|e| ApiError { status: None, message: format!("unexpected response from the server: {e}") })
 }
 
 /// Every certificate in a PEM file.

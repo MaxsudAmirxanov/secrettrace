@@ -75,5 +75,72 @@
       "digest": "80c9237df52c96d9c46cfd2356131972c28cd8f131019186c99155bae8d90231",
       "hints": {}
     }
+  ],
+  "salted_domain": "secrettrace/v2\\u0000",
+  "salted_note": "digest = SHA-256(salted_domain || salt bytes || canonical). Generated with Python hashlib, independently of the Rust and TypeScript code.",
+  "salted_vectors": [
+    {
+      "salt": "000102030405060708090a0b0c0d0e0f",
+      "type": "api_key",
+      "raw": "AKIAIOSFODNN7EXAMPLE",
+      "canonical": "AKIAIOSFODNN7EXAMPLE",
+      "digest": "50d297237251785176dc2e562ad704554f3684aec6536a6de2cf07e3cb2bdfc4"
+    },
+    {
+      "salt": "9f2c41e07ab35d16c84e2b90f1a7d35e",
+      "type": "api_key",
+      "raw": "  AKIAIOSFODNN7EXAMPLE\r\n",
+      "canonical": "AKIAIOSFODNN7EXAMPLE",
+      "digest": "09c57d4b5d982f3bd9618be8f848c867b46fef32704e3703b580fc106534a1f4"
+    },
+    {
+      "salt": "000102030405060708090a0b0c0d0e0f",
+      "type": "token",
+      "raw": "ghp_0123456789abcdefghijABCDEFGHIJ0123",
+      "canonical": "ghp_0123456789abcdefghijABCDEFGHIJ0123",
+      "digest": "3da3792f1e3d6c1b645e638a995af5bb2919dc4a893169e9a759a2ced19b9b2b"
+    },
+    {
+      "salt": "9f2c41e07ab35d16c84e2b90f1a7d35e",
+      "type": "password",
+      "raw": "correct horse battery staple",
+      "canonical": "correct horse battery staple",
+      "digest": "d19edaad385d7d289be9cea5de4f11a92d12d53817d705c383afca1ce9af82e4"
+    },
+    {
+      "salt": "000102030405060708090a0b0c0d0e0f",
+      "type": "password",
+      "raw": "пароль-123",
+      "canonical": "пароль-123",
+      "digest": "55d86859e6ade33b8fbea9fac19de184e8f3505e78a2d32c43a31ab8163560a8"
+    },
+    {
+      "salt": "9f2c41e07ab35d16c84e2b90f1a7d35e",
+      "type": "db_connection_string",
+      "raw": "postgres://app:s3cr3t@db:5432/app",
+      "canonical": "postgres://app:s3cr3t@db:5432/app",
+      "digest": "7568f61f34cb3d016ce809114b6e1eb8a572816a988347f6120f7b3bcf389915"
+    },
+    {
+      "salt": "000102030405060708090a0b0c0d0e0f",
+      "type": "private_key",
+      "raw": "-----BEGIN PRIVATE KEY-----\nMIIBVAIBADANBgkqhkiG9w0BAQEFAASCAT4w\nggE6AgEAAkEAq7BFUpkGp3+XQorKIXQEz9==\n-----END PRIVATE KEY-----\n",
+      "canonical": "MIIBVAIBADANBgkqhkiG9w0BAQEFAASCAT4wggE6AgEAAkEAq7BFUpkGp3+XQorKIXQEz9==",
+      "digest": "47cd63a9ff1fb513b549f9537b505cb80196a2e892e638471fef6d3d5492671c"
+    },
+    {
+      "salt": "9f2c41e07ab35d16c84e2b90f1a7d35e",
+      "type": "private_key",
+      "raw": "-----BEGIN PRIVATE KEY-----\\nMIIBVAIBADANBgkqhkiG9w0BAQEFAASCAT4w\\nggE6AgEAAkEAq7BFUpkGp3+XQorKIXQEz9==\\n-----END PRIVATE KEY-----\\n",
+      "canonical": "MIIBVAIBADANBgkqhkiG9w0BAQEFAASCAT4wggE6AgEAAkEAq7BFUpkGp3+XQorKIXQEz9==",
+      "digest": "774cd30e17b514d5c1bfb23e1f3ccb351b2fb1360ea062e55fdc2eafa7d3a917"
+    },
+    {
+      "salt": "000102030405060708090a0b0c0d0e0f",
+      "type": "ssh_key",
+      "raw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq user@laptop",
+      "canonical": "AAAAC3NzaC1lZDI1NTE5AAAAIGq",
+      "digest": "2435b409fcd71655fbad4532ea297b72251292ec54b9b983ea8893d6cf2fa46f"
+    }
   ]
 }

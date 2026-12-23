@@ -38,31 +38,26 @@ SecretTrace tracks the known ones.
 
 ## How it works
 
-```mermaid
-flowchart LR
-    subgraph clients[Your machines]
-        CLI["CLI / CI job<br/>extracts candidates,<br/>hashes them locally"]
-        UI["Web UI<br/>hashes the value<br/>in the browser"]
-    end
-    Bait["Anyone using<br/>a leaked canary"]
-
-    subgraph host[SecretTrace host]
-        Edge["nginx edge<br/>:443 TLS · :8443 mTLS · :8081 canary"]
-        Server["secrettrace-server<br/>HMAC with server pepper"]
-        Worker["worker<br/>scheduled git scans"]
-        DB[("Postgres")]
-    end
-
-    UI -- "TLS" --> Edge
-    CLI -- "mTLS + API token" --> Edge
-    Bait -- "HTTP" --> Edge
-    Edge --> Server --> DB
-    Worker --> DB
+```
+ Your machines                          SecretTrace host
+ ─────────────                          ────────────────────────────────────────────────────
+ Web UI          ── TLS :443 ───────┐
+ hashes the value in the browser    │   ┌────────────┐     ┌────────────────────┐    ┌──────────┐
+                                    ├──▶│ nginx edge │────▶│ secrettrace-server │───▶│ Postgres │
+ CLI / CI job    ── mTLS :8443 ─────┤   └────────────┘     │ HMAC(pepper, ...)  │    └──────────┘
+ extracts candidates, hashes them   │                      └────────────────────┘         ▲
+ locally, sends digests + token     │                                                     │
+                                    │                      ┌────────────────────┐         │
+ Anyone using a leaked canary       │                      │ worker             │─────────┘
+                 ── HTTP :8081 ─────┘                      │ scheduled git scans│
+                                                           └────────────────────┘
 ```
 
-1. **Digest on the client.** `digest = SHA-256("secrettrace/v1\0" || normalize(value))`. The value never
-   leaves the machine. The browser uses a TypeScript port of the same code, checked against the shared test
-   vectors in `testdata/digest_vectors.json`.
+1. **Digest on the client.** `digest = SHA-256("secrettrace/v2\0" || salt || normalize(value))`. The value
+   never leaves the machine. `salt` is a public, random 16-byte value per installation
+   (`GET /api/v1/config`), so a dictionary of digests has to be built for each installation separately. The
+   browser uses a TypeScript port of the same code, checked against shared test vectors in
+   `testdata/digest_vectors.json` that were computed by an independent Python implementation.
 2. **Fingerprint on the server.** The server stores `HMAC(pepper, digest)`. Pepper keys are versioned and can
    be rotated. A database dump alone is not enough to test guesses offline.
 3. **Two-phase ingest.** A scanner first sends the digests of all candidates and learns which ones are
@@ -103,11 +98,21 @@ flowchart LR
 **Canary tokens**
 - `url` canaries (a link) and `api_key` canaries (a service URL plus an `ak_…` key in `.env` format).
 - A dedicated edge listener answers every request with the same `404`, so a hit looks the same as a miss.
+  The answer comes before a hit is written, so response time does not give a planted token away either.
   Only an HMAC of each token is stored.
 - `api_key` canaries are also registered as secrets, so a scan that finds one reports it like any other leak.
 
+**Alerts**
+- A canary hit raises a `canary.triggered` alert (critical). A registered secret found in a new place outside
+  its allow rules raises a `secret.violation` alert (high, or critical when the secret is a canary's key). One
+  open alert per canary or secret; later occurrences bump its counter.
+- `GET /api/v1/alerts` and `PATCH /api/v1/alerts/{id}` (acknowledge, resolve, false positive).
+- `secrettrace-server notify` sends open alerts to a webhook (signed with HMAC-SHA256) and/or a Telegram chat,
+  with retries and a repeat interval so a flood becomes one message with a count. Telegram gets names and
+  counts only, never repository paths or client addresses. See [Notifications](#notifications).
+
 **Deployment**
-- Docker Compose stack: Postgres, a one-shot migration, server, worker and an nginx edge.
+- Docker Compose stack: Postgres, a one-shot migration, server, worker, notifier and an nginx edge.
 - TLS for the UI and API. mTLS with CRL checks for ingest. A small PKI script (`make pki`, `make client-cert`,
   `make revoke-cert`).
 - A distroless server image, non-root containers, read-only filesystems, dropped capabilities, Docker secrets and separate database roles
@@ -165,6 +170,24 @@ secrettrace extract .env k8s/secret.yaml
 secrettrace scan git . --locate --min-confidence medium
 ```
 
+### Notifications
+
+The `notifier` service of the Compose stack delivers alerts. It needs the database and outbound HTTPS, nothing
+else (no pepper, data key or canary key). Set in `.env` next to `docker-compose.yml`:
+
+```sh
+# Webhook: put the signing key in deploy/secrets/notify_webhook_secret (at least 32 characters).
+ST_NOTIFY_WEBHOOK_URL=https://hooks.example.com/secrettrace
+# Telegram: put the bot token from @BotFather in deploy/secrets/notify_telegram_bot_token.
+ST_NOTIFY_TELEGRAM_CHAT_ID=-1001234567890
+ST_NOTIFY_MIN_SEVERITY=high          # low | medium | high | critical
+ST_PUBLIC_URL=https://st.example.com # links in messages
+```
+
+Each webhook request carries `X-SecretTrace-Timestamp` and
+`X-SecretTrace-Signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>`. Recompute it over the raw body,
+compare in constant time and reject old timestamps. Without a channel configured, the notifier idles.
+
 The full API is described in [`docs/openapi.json`](docs/openapi.json), and the server also serves it at
 `GET /api/v1/openapi.json`. Configuration is documented in [`.env.example`](.env.example).
 
@@ -210,12 +233,12 @@ Done: registry, authentication with TOTP, audit log, extraction, fs and git scan
 CLI, web UI, TLS and mTLS edge, canary tokens, and an E2E test of the real Compose stack.
 
 Not done yet, or known gaps:
-- **No notification delivery yet** (email, Telegram, webhooks). Canary hits create alerts in the UI.
-  Violations are visible in the UI and through CLI exit codes.
+- **Alerts have an API and notifications, but no page in the web UI yet.** Email delivery is not done.
 - **The web UI is in Russian only.** English is next on the list.
-- **Client-side digests use a fixed domain separator, not a per-install salt.** Treat digests as sensitive:
-  a digest of a weak password can be brute-forced. `extract` and `scan` print digests only with
-  `--show-digests`.
+- **A digest of a weak password can still be brute-forced.** The per-installation salt stops precomputed
+  dictionaries, not targeted guessing. Treat digests as sensitive: `extract` and `scan` print them only with
+  `--show-digests`. Installations that registered secrets before the salt existed keep the legacy unsalted
+  digest, because their fingerprints cannot be recomputed without the values.
 - Most design docs are in Russian.
 - No tagged release, signed binaries or published images yet. Build from source.
 - No external security audit.

@@ -2,8 +2,9 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { useCanaries, useCreateCanary } from "../api/hooks";
-import type { CanaryKind, CreatedCanary } from "../api/types";
+import type { AllowRule, CanaryKind, CreatedCanary } from "../api/types";
 import { Can } from "../auth/guards";
+import { AllowRulesEditor, cleanRules, rulesError } from "../components/AllowRulesEditor";
 import { IconBell, IconPlus } from "../components/icons";
 import { Modal } from "../components/Modal";
 import { DataTable } from "../components/Table";
@@ -19,13 +20,17 @@ function CreateModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
   const [kind, setKind] = useState<CanaryKind>("api_key");
   const [plantedAt, setPlantedAt] = useState("");
   const [memo, setMemo] = useState("");
+  const [rules, setRules] = useState<AllowRule[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [rulesErr, setRulesErr] = useState<string | null>(null);
 
   const submit = () => {
     const e = canaryError({ name, plantedAt, memo });
+    const re = kind === "api_key" ? rulesError(rules) : null;
     setErr(e);
-    if (e) return;
-    create.mutate(canaryBody({ name, kind, plantedAt, memo }), { onSuccess: (c) => onCreated(c) });
+    setRulesErr(re);
+    if (e || re) return;
+    create.mutate(canaryBody({ name, kind, plantedAt, memo, rules: cleanRules(rules) }), { onSuccess: (c) => onCreated(c) });
   };
 
   return (
@@ -69,6 +74,17 @@ function CreateModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
             />
           )}
         </Field>
+        {kind === "api_key" && (
+          <div>
+            <p className="text-sm font-medium">Место посадки для сканов</p>
+            <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">
+              Где ключ лежит законно. Скан, нашедший его здесь, подтвердит посадку и не сломает CI. Находка в любом другом месте
+              — нарушение: так виден путь утечки ещё до использования ключа.
+            </p>
+            <AllowRulesEditor rules={rules} onChange={setRules} />
+            {rulesErr && <p className="mt-2 text-xs font-medium text-rose-600">{rulesErr}</p>}
+          </div>
+        )}
         <Field label="Заметка">
           {(id) => <Textarea id={id} rows={2} value={memo} onChange={(e) => setMemo(e.target.value)} maxLength={2000} />}
         </Field>

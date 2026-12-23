@@ -160,7 +160,7 @@ pub fn generate_key() -> Zeroizing<String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use st_core::digest_normalized;
+    use st_core::{DigestSalt, digest_normalized};
 
     use super::*;
 
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn fingerprints_depend_on_key_and_version() {
         let p = Pepper::parse(&spec(&format!("1:{},2:{}", key(1), key(2))), None).unwrap();
-        let d = digest_normalized("AKIAIOSFODNN7EXAMPLE");
+        let d = digest_normalized(&DigestSalt::LEGACY, "AKIAIOSFODNN7EXAMPLE");
         let (v, fp) = p.fingerprint_current(&d);
         assert_eq!(v, 2);
         assert_eq!(p.fingerprint(2, &d), Some(fp));
@@ -211,7 +211,7 @@ mod tests {
         // Deterministic.
         assert_eq!(p.fingerprint_current(&d), p.fingerprint_current(&d));
         // Different values → different fingerprints.
-        assert_ne!(p.fingerprint_current(&digest_normalized("other-secret")).1, fp);
+        assert_ne!(p.fingerprint_current(&digest_normalized(&DigestSalt::LEGACY, "other-secret")).1, fp);
     }
 
     /// Known-answer test computed with Python's `hmac` module. Any change here
@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn known_answer() {
         let p = Pepper::parse(&spec(&format!("1:{}", key(1))), None).unwrap();
-        let fp = p.fingerprint(1, &digest_normalized("AKIAIOSFODNN7EXAMPLE")).unwrap();
+        let fp = p.fingerprint(1, &digest_normalized(&DigestSalt::LEGACY, "AKIAIOSFODNN7EXAMPLE")).unwrap();
         assert_eq!(hex::encode(fp.as_bytes()), "380fb931b97934dcbb8fa28e65e44d4e94b5607fc9264dc52e0019c533690073");
     }
 

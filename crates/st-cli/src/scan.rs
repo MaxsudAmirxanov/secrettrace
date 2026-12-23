@@ -15,15 +15,16 @@ use std::time::Instant;
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
-use st_core::Digest;
-use st_extract::{Candidate, Confidence};
+use st_core::{Digest, DigestSalt};
+use st_extract::{Candidate, Confidence, Extractor};
 use st_source::{
     Change, DEFAULT_MAX_FILE_BYTES, DocumentFindings, FsOptions, FsSource, GitOptions, GitRepo, Locator, ObjectId,
     Occurrence, Report, Stats, TextEncoding, scan,
 };
+use zeroize::Zeroizing;
 
 use crate::OutputArgs;
-use crate::client::{Client, ServerArgs, read_token};
+use crate::client::{Auth, Client, ServerArgs, read_token};
 use crate::submit::{self, FindingOut, FindingsTotals};
 
 /// Exit code: registered secrets found where `--fail-on` says they must not be.
@@ -235,6 +236,37 @@ fn blobs_where(report: &Report, keep: impl Fn(&Candidate) -> bool) -> Vec<Object
 
 // ── server mode ─────────────────────────────────────────────────────────────
 
+/// A server connection, opened before any file is read: the digest salt comes from the
+/// server, and a wrong token or certificate fails before a long scan.
+struct Session {
+    client: Client,
+    token: Zeroizing<String>,
+    salt: DigestSalt,
+}
+
+#[derive(serde::Deserialize)]
+struct ClientConfig {
+    digest_salt: DigestSalt,
+}
+
+impl Session {
+    fn open(args: &SubmitArgs, common: &CommonArgs) -> anyhow::Result<Self> {
+        if common.output.salt.is_some() {
+            bail!("--salt cannot be used with --server: the salt comes from the server");
+        }
+        let client = Client::new(&args.server)?;
+        let token = read_token(args.token_file.as_deref())?;
+        let config: ClientConfig = client
+            .get("/ingest/config", Auth::Bearer(&token))
+            .map_err(|e| anyhow::anyhow!("cannot read the server configuration: {e}"))?;
+        Ok(Self { client, token, salt: config.digest_salt })
+    }
+
+    fn extractor(&self, common: &CommonArgs) -> Extractor {
+        common.output.extractor_with(self.salt)
+    }
+}
+
 fn fs_to_server(
     paths: &[PathBuf],
     options: &FsOptions,
@@ -245,13 +277,15 @@ fn fs_to_server(
     let uri = args.source_uri.as_deref().context(
         "--source-uri is required with `scan fs --server`: the name this tree is recorded under, e.g. host:web-01/etc/app",
     )?;
+    let session = Session::open(args, common)?;
     let started = Instant::now();
     let source = FsSource::new(path, options.clone())?;
-    let report = scan(&common.output.extractor(), common.jobs(), |visit| source.walk(visit))?;
+    let report = scan(&session.extractor(common), common.jobs(), |visit| source.walk(visit))?;
     let root = path.display().to_string();
     let target =
         submit::Target { source_type: "filesystem", uri, environment: args.environment.as_deref(), full: true };
     send(
+        &session,
         args,
         common,
         &target,
@@ -283,15 +317,17 @@ fn git_to_server(
         let origin = git.remote_url("origin")?.context("the repository has no `origin` remote; pass --source-uri")?;
         submit::strip_credentials(&origin)
     };
+    let session = Session::open(args, common)?;
     let started = Instant::now();
     // The whole HEAD tree is read even when the history is limited, so the scan always
     // covers the current state and the server may mark unseen locations as gone.
     let options = GitOptions { revs, max_blob_bytes, current_tree: Some("HEAD".into()), ..GitOptions::default() };
-    let report = scan(&common.output.extractor(), common.jobs(), |visit| git.blobs(&options, visit))?;
+    let report = scan(&session.extractor(common), common.jobs(), |visit| git.blobs(&options, visit))?;
     let head = git.head_blobs()?;
     let target =
         submit::Target { source_type: "git_repo", uri: &uri, environment: args.environment.as_deref(), full: true };
     send(
+        &session,
         args,
         common,
         &target,
@@ -343,6 +379,7 @@ fn first_added<'a>(occ: &'a [Occurrence], path: &str) -> Option<&'a ObjectId> {
 /// the outcome into an exit code.
 #[allow(clippy::too_many_arguments)]
 fn send<'r>(
+    session: &Session,
     args: &SubmitArgs,
     common: &CommonArgs,
     target: &submit::Target<'_>,
@@ -351,12 +388,11 @@ fn send<'r>(
     findings: impl FnOnce(&HashSet<Digest>) -> anyhow::Result<Vec<FindingOut>>,
     row: impl Fn(&'r DocumentFindings, &'r Candidate) -> Row<'r>,
 ) -> anyhow::Result<ExitCode> {
-    let client = Client::new(&args.server)?;
-    let token = read_token(args.token_file.as_deref())?;
+    let Session { client, token, .. } = session;
     let min = Confidence::from(common.output.min_confidence);
     let digests = unique_digests(report, min);
 
-    let scan = submit::Scan::start(&client, &token, target)?;
+    let scan = submit::Scan::start(client, token, target)?;
     eprintln!("secrettrace: scan {} of {} {} on {}", scan.id, target.source_type, target.uri, client.base());
     let exchange = || -> anyhow::Result<(HashSet<Digest>, FindingsTotals)> {
         let matched = scan.match_digests(&digests)?;

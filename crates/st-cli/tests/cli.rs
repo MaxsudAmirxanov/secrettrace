@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
-use st_core::{SecretType, prepare};
+use st_core::{DigestSalt, SecretType, prepare};
 
 fn run(args: &[&str], stdin: &str) -> Output {
     run_env(args, stdin, &[])
@@ -33,10 +33,12 @@ const ENV: &str = "DB_PASSWORD=hunter2hunter2\nREDIS_URL=redis://:r3dis-Passw0rd
 
 #[test]
 fn digest_from_stdin() {
-    let out = run(&["digest", "--type", "password", "--stdin"], "hunter2hunter2\n");
+    const SALT: &str = "9f2c41e07ab35d16c84e2b90f1a7d35e";
+    let out = run(&["digest", "--type", "password", "--stdin", "--salt", SALT], "hunter2hunter2\n");
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["digest"], prepare(SecretType::Password, "hunter2hunter2").unwrap().0.to_hex());
+    let salt: DigestSalt = SALT.parse().unwrap();
+    assert_eq!(v["digest"], prepare(&salt, SecretType::Password, "hunter2hunter2").unwrap().0.to_hex());
     assert_eq!(v["masked"], "••••••••");
     assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
 }
@@ -63,7 +65,7 @@ fn extract_digests_only_on_request_and_filters_confidence() {
     let out = run(&["extract", "--show-digests", "--min-confidence", "medium", "-"], ENV);
     assert!(out.status.success());
     let rows = lines(&out);
-    let expected = prepare(SecretType::Password, "hunter2hunter2").unwrap().0.to_hex();
+    let expected = prepare(&DigestSalt::LEGACY, SecretType::Password, "hunter2hunter2").unwrap().0.to_hex();
     assert!(rows.iter().any(|r| r["digest"] == expected.as_str()));
     assert!(rows.iter().all(|r| r["confidence"] != "low"));
 }

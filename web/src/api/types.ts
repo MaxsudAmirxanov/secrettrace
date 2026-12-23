@@ -15,6 +15,11 @@ export interface Page<T> {
   next_cursor?: string;
 }
 
+/** `GET /api/v1/config`: the installation digest salt (hex, empty for legacy installations). */
+export interface ClientConfig {
+  digest_salt: string;
+}
+
 export interface Me {
   id: string;
   username: string;
@@ -305,6 +310,8 @@ export interface CanaryCreate {
   kind: CanaryKind;
   planted_at?: string;
   memo?: string;
+  /** `api_key` only: where it is planted (allow rules of its registered secret). */
+  allow_rules?: AllowRule[];
 }
 
 /** Returned once: the server keeps only an HMAC of the token. */

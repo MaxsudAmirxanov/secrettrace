@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use st_core::{Hints, SecretType, prepare};
+use st_core::{DigestSalt, Hints, SecretType, prepare};
 use zeroize::Zeroizing;
 
 use crate::CliSecretType;
@@ -50,6 +50,11 @@ pub struct RegisterArgs {
 struct LoginRequest<'a> {
     username: &'a str,
     password: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ClientConfig {
+    digest_salt: DigestSalt,
 }
 
 #[derive(Deserialize)]
@@ -112,9 +117,14 @@ pub fn run(args: &RegisterArgs) -> anyhow::Result<()> {
         None => serde_json::Value::Array(Vec::new()),
     };
 
+    // The salt is public; fetching it first also checks the server is reachable before
+    // the value is typed in.
+    let config: ClientConfig =
+        client.get("/config", Auth::None).map_err(|e| anyhow::anyhow!("cannot read the server configuration: {e}"))?;
+
     let secret_type = SecretType::from(args.secret_type);
     let value = crate::read_value(secret_type, args.stdin)?;
-    let (digest, hints) = prepare(secret_type, &value).context("value rejected")?;
+    let (digest, hints) = prepare(&config.digest_salt, secret_type, &value).context("value rejected")?;
     drop(value); // zeroized here
 
     let password = Zeroizing::new(

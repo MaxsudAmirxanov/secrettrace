@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
-use st_core::Digest;
-use st_extract::{Candidate, Extractor};
+use st_core::{Digest, DigestSalt};
+use st_extract::{Candidate, Config, Extractor};
 use st_source::{Change, GitOptions, GitRepo, Locator, ObjectId, Occurrence, Report};
 
 use super::JobError;
@@ -98,6 +98,7 @@ pub fn scan_mirror(
     mirror: &Path,
     old_tips: &[ObjectId],
     max_blob_bytes: u64,
+    salt: DigestSalt,
     threads: NonZeroUsize,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Scanned, Option<JobError>> {
@@ -116,7 +117,7 @@ pub fn scan_mirror(
         current_tree: Some("HEAD".into()),
         ..GitOptions::default()
     };
-    let extractor = Extractor::default();
+    let extractor = Extractor::new(Config { salt, ..Config::default() });
     let mut read: HashSet<ObjectId> = HashSet::new();
     let result = st_source::scan(&extractor, threads, |visit| {
         if tips.is_empty() {

@@ -149,6 +149,8 @@ async fn runtime_role_grants_cover_every_table(pool: PgPool) {
         let want = match name.as_str() {
             "_sqlx_migrations" => (false, false, false, false),
             "audit_log" => (true, true, false, false),
+            // Changing the digest salt would orphan every fingerprint.
+            "installation" => (true, false, false, false),
             _ => (true, true, true, true),
         };
         assert_eq!((select, insert, update, delete), want, "st_app grants on {name} (SELECT, INSERT, UPDATE, DELETE)");
@@ -207,4 +209,27 @@ async fn schema_constraints_protect_hint_policy(pool: PgPool) {
             );
         }
     }
+}
+
+/// `0007_installation`: an installation that already has secrets keeps the legacy,
+/// unsalted digest (their fingerprints cannot be recomputed); a new one gets a salt.
+#[sqlx::test(migrations = false)]
+async fn salt_migration_keeps_existing_installations_on_legacy_digests(pool: PgPool) {
+    use std::borrow::Cow;
+    let all = &st_server::db::MIGRATOR;
+    let before = sqlx::migrate::Migrator {
+        migrations: Cow::Owned(all.migrations.iter().filter(|m| m.version < 7).cloned().collect()),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    before.run(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO secrets (name, type, owner, fingerprint, pepper_version)
+         VALUES ('old', 'password', 'platform', decode(repeat('ab', 32), 'hex'), 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    all.run(&pool).await.unwrap();
+    let salt = st_server::installation::digest_salt(&pool).await.unwrap();
+    assert!(salt.is_legacy(), "existing secrets must keep matching: {salt:?}");
 }

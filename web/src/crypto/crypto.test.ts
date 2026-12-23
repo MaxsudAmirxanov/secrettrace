@@ -25,13 +25,21 @@ const fail = (t: SecretType, v: string) => {
 
 describe("shared test vectors (independent implementation)", () => {
   for (const v of vectors.vectors as Vector[]) {
-    it(`${v.type}: ${JSON.stringify(v.raw).slice(0, 40)}`, async () => {
+    it(`legacy ${v.type}: ${JSON.stringify(v.raw).slice(0, 40)}`, async () => {
       expect(normalize(v.type, v.raw)).toBe(v.canonical);
-      const p = await prepare(v.type, v.raw);
+      const p = await prepare("", v.type, v.raw);
       expect(p.digest).toBe(v.digest);
       expect(p.hints).toEqual(v.hints);
     });
   }
+  for (const v of vectors.salted_vectors as (Omit<Vector, "hints"> & { salt: string })[]) {
+    it(`salted ${v.type}: ${JSON.stringify(v.raw).slice(0, 40)}`, async () => {
+      expect((await prepare(v.salt, v.type, v.raw)).digest).toBe(v.digest);
+    });
+  }
+  it("rejects a malformed salt", async () => {
+    await expect(prepare("ABCD", "token", "abcdef123")).rejects.toThrow(/salt/);
+  });
 });
 
 describe("normalize (mirrors st-core unit tests)", () => {

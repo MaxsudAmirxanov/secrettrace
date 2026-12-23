@@ -23,6 +23,8 @@ enum Command {
     Serve,
     /// Run server-side scans: the job queue, the scheduler and the reaper.
     Worker,
+    /// Deliver open alerts to the configured webhook and Telegram chat.
+    Notify,
     /// Apply database migrations (uses `ST_MIGRATION_DATABASE_URL` if set).
     Migrate,
     /// Recompute the audit log hash chain and report the head hash.
@@ -70,6 +72,7 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Command::Worker => return run_worker().await,
+        Command::Notify => return run_notifier().await,
         _ => {}
     }
 
@@ -85,7 +88,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::ResetMfa { username } => reset_mfa(&config, &username).await,
         Command::UnlockUser { username } => unlock_user(&config, &username).await,
-        Command::GenPepper { .. } | Command::GenDataKey | Command::Worker => unreachable!("handled above"),
+        Command::GenPepper { .. } | Command::GenDataKey | Command::Worker | Command::Notify => {
+            unreachable!("handled above")
+        }
     }
 }
 
@@ -110,6 +115,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
         None => None,
     };
+    let recorder = state.canary_recorder.clone();
     let router = app::router_with_web(state, limits, web);
 
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
@@ -119,6 +125,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    // Canary hits answered but not yet written.
+    if tokio::time::timeout(std::time::Duration::from_secs(10), recorder.idle()).await.is_err() {
+        tracing::warn!("shut down with canary hits still being recorded");
+    }
     tracing::info!("shut down");
     Ok(())
 }
@@ -149,6 +159,15 @@ async fn run_worker() -> anyhow::Result<()> {
     let worker = worker::Worker::new(pool, std::sync::Arc::new(settings.pepper), settings.worker);
     worker.run(shutdown_signal()).await?;
     tracing::info!("worker shut down");
+    Ok(())
+}
+
+async fn run_notifier() -> anyhow::Result<()> {
+    let settings = st_server::config::NotifySettings::from_env().context("invalid configuration")?;
+    logging::init(settings.log_format);
+    let pool = db::connect_lazy(&settings.database_url, settings.db_max_connections)?;
+    st_server::notify::run(pool, settings.notify, shutdown_signal()).await?;
+    tracing::info!("notifier shut down");
     Ok(())
 }
 

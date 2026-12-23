@@ -151,6 +151,115 @@ impl WorkerSettings {
     }
 }
 
+/// Configuration of `secrettrace-server notify`: database and delivery channels. No pepper,
+/// data key or canary key: the notifier only reads alerts and sends them out.
+#[derive(Debug)]
+pub struct NotifySettings {
+    pub database_url: SecretString,
+    pub db_max_connections: u32,
+    pub log_format: LogFormat,
+    pub notify: crate::notify::NotifyConfig,
+}
+
+impl NotifySettings {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let env = Env { lookup: &lookup };
+        let mut n = crate::notify::NotifyConfig::new();
+
+        let url = env.get("ST_NOTIFY_WEBHOOK_URL");
+        let secret = env.secret("ST_NOTIFY_WEBHOOK_SECRET")?;
+        n.webhook = match (url, secret) {
+            (None, None) => None,
+            (None, Some(_)) => return Err(ConfigError::Missing("ST_NOTIFY_WEBHOOK_URL")),
+            (Some(_), None) => {
+                return Err(invalid(
+                    "ST_NOTIFY_WEBHOOK_SECRET",
+                    "required with ST_NOTIFY_WEBHOOK_URL (signs every request)",
+                ));
+            }
+            (Some(url), Some(secret)) => {
+                let allow_http = env.parse_or("ST_NOTIFY_WEBHOOK_ALLOW_HTTP", false)?;
+                let url = url.trim().to_owned();
+                if !(url.starts_with("https://") || (allow_http && url.starts_with("http://")))
+                    || url.contains(['#', '@'])
+                    || url.chars().any(char::is_whitespace)
+                {
+                    return Err(invalid(
+                        "ST_NOTIFY_WEBHOOK_URL",
+                        "must be an https URL without credentials or fragment (http only with ST_NOTIFY_WEBHOOK_ALLOW_HTTP=true)",
+                    ));
+                }
+                if secrecy::ExposeSecret::expose_secret(&secret).len() < 32 {
+                    return Err(invalid("ST_NOTIFY_WEBHOOK_SECRET", "must be at least 32 characters"));
+                }
+                Some(crate::notify::Webhook { url, secret })
+            }
+        };
+
+        let token = env.secret("ST_NOTIFY_TELEGRAM_BOT_TOKEN")?;
+        let chat = env.get("ST_NOTIFY_TELEGRAM_CHAT_ID");
+        n.telegram = match (token, chat) {
+            (None, None) => None,
+            (None, Some(_)) => return Err(ConfigError::Missing("ST_NOTIFY_TELEGRAM_BOT_TOKEN")),
+            (Some(_), None) => return Err(ConfigError::Missing("ST_NOTIFY_TELEGRAM_CHAT_ID")),
+            (Some(token), Some(chat)) => {
+                let t = secrecy::ExposeSecret::expose_secret(&token);
+                let token_ok = t.split_once(':').is_some_and(|(id, rest)| {
+                    !id.is_empty()
+                        && id.bytes().all(|b| b.is_ascii_digit())
+                        && !rest.is_empty()
+                        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                });
+                if !token_ok {
+                    return Err(invalid("ST_NOTIFY_TELEGRAM_BOT_TOKEN", "expected <bot id>:<token> from @BotFather"));
+                }
+                let chat = chat.trim().to_owned();
+                let numeric = chat.strip_prefix('-').unwrap_or(&chat);
+                let chat_ok =
+                    (!numeric.is_empty() && numeric.len() <= 20 && numeric.bytes().all(|b| b.is_ascii_digit()))
+                        || chat.strip_prefix('@').is_some_and(|c| {
+                            (5..=32).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        });
+                if !chat_ok {
+                    return Err(invalid("ST_NOTIFY_TELEGRAM_CHAT_ID", "a numeric chat id or @channelname"));
+                }
+                Some(crate::notify::Telegram {
+                    bot_token: token,
+                    chat_id: chat,
+                    api_base: crate::notify::TELEGRAM_API.into(),
+                })
+            }
+        };
+
+        n.min_severity = env.parse_or("ST_NOTIFY_MIN_SEVERITY", n.min_severity)?;
+        n.repeat_interval = env.secs("ST_NOTIFY_REPEAT_SECS", n.repeat_interval, 60..=86_400)?;
+        n.poll_interval = env.secs("ST_NOTIFY_POLL_INTERVAL_SECS", n.poll_interval, 1..=3600)?;
+        n.public_url = match env.get("ST_PUBLIC_URL").map(|u| u.trim().trim_end_matches('/').to_owned()) {
+            None => None,
+            Some(u)
+                if (u.starts_with("https://") || u.starts_with("http://"))
+                    && !u.contains(['?', '#', '@'])
+                    && !u.chars().any(char::is_whitespace) =>
+            {
+                Some(u)
+            }
+            Some(_) => {
+                return Err(invalid("ST_PUBLIC_URL", "must be an http(s) URL without credentials, query or fragment"));
+            }
+        };
+        Ok(Self {
+            database_url: env.secret("ST_DATABASE_URL")?.ok_or(ConfigError::Missing("ST_DATABASE_URL"))?,
+            db_max_connections: env.parse_or("ST_DB_MAX_CONNECTIONS", 2)?,
+            log_format: env.log_format()?,
+            notify: n,
+        })
+    }
+}
+
 impl WorkerConfig {
     /// `ST_WORKER_*` variables over [`WorkerConfig::new`] defaults.
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -520,6 +629,55 @@ mod tests {
         assert!(any.allow_any_host && any.allowed_hosts.is_empty());
         let listed = load(&[("ST_WORKER_ALLOWED_HOSTS", "git.example")]).unwrap();
         assert!(!listed.allow_any_host);
+    }
+
+    #[test]
+    fn notify_settings() {
+        let db = ("ST_DATABASE_URL", "postgres://x");
+        let get = |pairs: &[(&str, &str)]| {
+            let m: HashMap<String, String> = pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            NotifySettings::from_lookup(|k| m.get(k).cloned())
+        };
+        let none = get(&[db]).unwrap();
+        assert!(none.notify.channels().is_empty());
+        assert_eq!(none.notify.min_severity, crate::routes::alerts::AlertSeverity::High);
+
+        let secret = "s".repeat(32);
+        let ok = get(&[
+            db,
+            ("ST_NOTIFY_WEBHOOK_URL", "https://hooks.example/st"),
+            ("ST_NOTIFY_WEBHOOK_SECRET", &secret),
+            ("ST_NOTIFY_TELEGRAM_BOT_TOKEN", "123456:AAE-x_y"),
+            ("ST_NOTIFY_TELEGRAM_CHAT_ID", "-1001234"),
+            ("ST_NOTIFY_MIN_SEVERITY", "critical"),
+            ("ST_PUBLIC_URL", "https://st.example.com/"),
+        ])
+        .unwrap();
+        assert_eq!(ok.notify.channels().len(), 2);
+        assert_eq!(ok.notify.public_url.as_deref(), Some("https://st.example.com"));
+        assert!(!format!("{ok:?}").contains(&secret) && !format!("{ok:?}").contains("AAE-x_y"));
+
+        for bad in [
+            vec![("ST_NOTIFY_WEBHOOK_URL", "https://hooks.example/st")],
+            vec![("ST_NOTIFY_WEBHOOK_URL", "http://hooks.example/st"), ("ST_NOTIFY_WEBHOOK_SECRET", secret.as_str())],
+            vec![("ST_NOTIFY_WEBHOOK_URL", "https://hooks.example/st"), ("ST_NOTIFY_WEBHOOK_SECRET", "short")],
+            vec![("ST_NOTIFY_TELEGRAM_BOT_TOKEN", "123456:AAE")],
+            vec![("ST_NOTIFY_TELEGRAM_BOT_TOKEN", "nope"), ("ST_NOTIFY_TELEGRAM_CHAT_ID", "1")],
+            vec![("ST_NOTIFY_TELEGRAM_BOT_TOKEN", "1:a"), ("ST_NOTIFY_TELEGRAM_CHAT_ID", "chat")],
+            vec![("ST_NOTIFY_MIN_SEVERITY", "urgent")],
+            vec![("ST_PUBLIC_URL", "https://st.example.com/?x")],
+        ] {
+            let mut pairs = vec![db];
+            pairs.extend(bad.iter().copied());
+            assert!(get(&pairs).is_err(), "{bad:?}");
+        }
+        let http = get(&[
+            db,
+            ("ST_NOTIFY_WEBHOOK_URL", "http://hooks.internal/st"),
+            ("ST_NOTIFY_WEBHOOK_SECRET", &secret),
+            ("ST_NOTIFY_WEBHOOK_ALLOW_HTTP", "true"),
+        ]);
+        assert!(http.is_ok());
     }
 
     #[test]

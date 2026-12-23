@@ -5,11 +5,11 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use st_core::{Digest, SecretType, prepare};
+use st_core::{Digest, DigestSalt, SecretType, prepare};
 use st_extract::{Candidate, Confidence, Config, Detector, Encoding, Extraction, Extractor, known_rules};
 
 fn digest(ty: SecretType, value: &str) -> Digest {
-    prepare(ty, value).expect("fixture value is valid").0
+    prepare(&DigestSalt::LEGACY, ty, value).expect("fixture value is valid").0
 }
 
 fn extract(text: &str) -> Extraction {
@@ -434,4 +434,14 @@ fn random_inputs_never_panic_and_spans_are_valid() {
             assert!(text.is_char_boundary(c.span.start) && text.is_char_boundary(c.span.end));
         }
     }
+}
+
+#[test]
+fn digests_use_the_configured_salt() {
+    let salt = DigestSalt::new([7; st_core::SALT_LEN]);
+    let text = "DB_PASSWORD=Zq8vN3kLmP0rT5wY2bC7\n";
+    let salted = Extractor::new(Config { salt, ..Config::default() }).extract(text);
+    let [c] = salted.candidates.as_slice() else { panic!("one candidate expected") };
+    assert_eq!(c.digest, prepare(&salt, SecretType::Password, "Zq8vN3kLmP0rT5wY2bC7").unwrap().0);
+    assert_ne!(c.digest, digest(SecretType::Password, "Zq8vN3kLmP0rT5wY2bC7"), "legacy digest differs");
 }

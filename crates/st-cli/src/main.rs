@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use st_core::{Hints, SecretType, mask, prepare};
+use st_core::{DigestSalt, Hints, SecretType, mask, prepare};
 use st_extract::{Candidate, Confidence, Config, Extractor, looks_binary};
 use zeroize::Zeroizing;
 
@@ -49,6 +49,11 @@ enum Command {
         /// Read the value from stdin instead of an interactive hidden prompt.
         #[arg(long)]
         stdin: bool,
+        /// The installation's digest salt: `digest_salt` from `GET /api/v1/config` on your
+        /// server (32 hex characters; empty for a legacy installation). A digest computed
+        /// with the wrong salt registers fine but never matches anything.
+        #[arg(long, value_name = "HEX", env = "SECRETTRACE_DIGEST_SALT")]
+        salt: DigestSalt,
     },
     /// Show the secret candidates found in files (diagnostic; matching happens on the server).
     ///
@@ -88,11 +93,19 @@ struct OutputArgs {
     /// Report only candidates at or above this confidence.
     #[arg(long, value_enum, default_value_t = CliConfidence::Low)]
     min_confidence: CliConfidence,
+    /// Digest salt for `--show-digests` (see `secrettrace digest --help`). Without it digests
+    /// are legacy (unsalted). With `--server` the salt always comes from the server.
+    #[arg(long, value_name = "HEX")]
+    salt: Option<DigestSalt>,
 }
 
 impl OutputArgs {
     fn extractor(&self) -> Extractor {
-        Extractor::new(Config { entropy: !self.no_entropy, ..Config::default() })
+        self.extractor_with(self.salt.unwrap_or(DigestSalt::LEGACY))
+    }
+
+    fn extractor_with(&self, salt: DigestSalt) -> Extractor {
+        Extractor::new(Config { entropy: !self.no_entropy, salt, ..Config::default() })
     }
 }
 
@@ -155,7 +168,7 @@ const EXIT_ERROR: u8 = 2;
 fn main() -> ExitCode {
     let ok = |r: anyhow::Result<()>| r.map(|()| ExitCode::SUCCESS);
     let result = match Cli::parse().command {
-        Command::Digest { secret_type, stdin } => ok(digest(secret_type.into(), stdin)),
+        Command::Digest { secret_type, stdin, salt } => ok(digest(secret_type.into(), stdin, &salt)),
         Command::Extract { paths, output } => ignore_broken_pipe(ok(extract(&paths, &output))),
         Command::Scan { target } => ignore_broken_pipe(scan::run(target)),
         Command::Register(args) => ok(register::run(&args)),
@@ -252,9 +265,9 @@ fn read_limited(path: &std::path::Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     Ok(buf)
 }
 
-fn digest(secret_type: SecretType, from_stdin: bool) -> anyhow::Result<()> {
+fn digest(secret_type: SecretType, from_stdin: bool, salt: &DigestSalt) -> anyhow::Result<()> {
     let value = read_value(secret_type, from_stdin)?;
-    let (digest, hints) = prepare(secret_type, &value).context("value rejected")?;
+    let (digest, hints) = prepare(salt, secret_type, &value).context("value rejected")?;
     drop(value); // zeroized here
 
     let out = DigestOutput { secret_type, digest: digest.to_hex(), masked: mask(&hints), hints };

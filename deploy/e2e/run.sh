@@ -147,7 +147,9 @@ export SECRETTRACE_TOKEN
 pass "token bound to CN e2e-ci, environment ci, git_repo https://git.example.com/e2e/**"
 
 step "register the secret by digest (computed by the CLI image)"
-DIGEST="$(printf '%s' "$SECRET" | docker run --rm -i "$CLI_IMAGE" digest --type token --stdin | jq -r .digest)"
+SALT="$(curl -sf --cacert "$E2E_CA" "$E2E_BASE/api/v1/config" | jq -r .digest_salt)"
+[[ "$SALT" =~ ^[0-9a-f]{32}$ ]] || fail "a fresh installation must have a digest salt: $SALT"
+DIGEST="$(printf '%s' "$SECRET" | docker run --rm -i "$CLI_IMAGE" digest --type token --stdin --salt "$SALT" | jq -r .digest)"
 [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || fail "bad digest: $DIGEST"
 SECRET_ID="$(api secret e2e-github-token "$DIGEST" | jq -r .id)"
 pass "secret $SECRET_ID"

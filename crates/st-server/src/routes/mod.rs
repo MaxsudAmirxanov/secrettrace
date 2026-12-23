@@ -1,7 +1,9 @@
+pub mod alerts;
 pub mod api_tokens;
 pub mod audit;
 pub mod auth;
 pub mod canaries;
+pub mod config;
 pub mod health;
 pub mod ingest;
 pub mod overview;

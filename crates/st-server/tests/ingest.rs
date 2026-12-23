@@ -769,6 +769,7 @@ async fn findings_share_the_match_budgets(pool: PgPool) {
 #[sqlx::test(migrator = "st_server::db::MIGRATOR")]
 async fn credential_bypass_uris_are_rejected(pool: PgPool) {
     // R2: variants of "credentials in the URI" that a naive `://userinfo@` check misses.
+    // The marker is not hex, so a random UUID in an audit row can never contain it.
     let mut env = setup(&pool, router(state(pool.clone()))).await;
     let (token, _) = env.token("agent", ALL_SCOPES).await;
     let rejected = [
@@ -777,10 +778,10 @@ async fn credential_bypass_uris_are_rejected(pool: PgPool) {
         "https:/u:p@h/r",
         "HTTPS://u:p@h/r",
         "user:pass@host/repo",
-        "https://gitlab/x?private_token=abc",
-        "https://h/x#access_token=abc",
-        "https://h/x?Password=abc",
-        "https://h/x?a=1&api_key=abc",
+        "https://gitlab/x?private_token=xyzzy",
+        "https://h/x#access_token=xyzzy",
+        "https://h/x?Password=xyzzy",
+        "https://h/x?a=1&api_key=xyzzy",
         r"https://h\u@x/r",
         // Any userinfo after `://` is refused, even without a password (contract §1).
         "ssh://git@h/org/repo.git",
@@ -788,7 +789,7 @@ async fn credential_bypass_uris_are_rejected(pool: PgPool) {
     for uri in rejected {
         let r = env.start(&token, uri, None, false).await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {}", r.body);
-        assert!(!r.body.to_string().contains("abc"), "error echoes the URI: {}", r.body);
+        assert!(!r.body.to_string().contains("xyzzy"), "error echoes the URI: {}", r.body);
     }
     for uri in ["git@github.com:org/repo.git", "https://h/repo?ref=main"] {
         let r = env.start(&token, uri, None, false).await;
@@ -801,7 +802,7 @@ async fn credential_bypass_uris_are_rejected(pool: PgPool) {
         .await
         .unwrap();
     for row in &audit {
-        assert!(!row.contains("abc") && !row.contains("u:p@") && !row.contains("pass@"), "{row}");
+        assert!(!row.contains("xyzzy") && !row.contains("u:p@") && !row.contains("pass@"), "{row}");
     }
 }
 

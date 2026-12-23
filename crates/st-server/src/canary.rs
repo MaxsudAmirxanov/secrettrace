@@ -11,9 +11,10 @@
 //! canaries by `HMAC-SHA256(ST_CANARY_KEY, domain || token)`: neither token values nor
 //! plain hashes are stored, so a database dump does not reveal which keys are bait.
 //!
-//! Every request gets the same answer, hit or not. A hit increments the canary's
-//! counter, stores the request metadata (bounded per canary), raises (or bumps) the
-//! canary's open alert and logs a warning.
+//! Every request gets the same answer, hit or not, and in the same time: the listener
+//! only looks the tokens up (one lock-free `SELECT`) before answering. After the answer a
+//! hit increments the canary's counter, stores the request metadata (bounded per canary),
+//! raises (or bumps) the canary's open alert and logs a warning ([`Recorder`]).
 
 use std::net::IpAddr;
 
@@ -233,30 +234,79 @@ pub struct Request<'a> {
     pub ip: Option<IpAddr>,
 }
 
-/// Record a hit for every enabled canary the request carries. Returns how many fired.
-pub async fn record(db: &PgPool, settings: &CanarySettings, req: &Request<'_>) -> Result<usize, sqlx::Error> {
+/// An enabled canary a request carries, found by [`find`].
+#[derive(Debug, Clone)]
+pub struct Matched {
+    pub id: Uuid,
+    via: Via,
+}
+
+/// What a hit row keeps of the request, owned, so recording can happen after the answer.
+#[derive(Debug, Clone)]
+pub struct HitMeta {
+    ip: Option<IpAddr>,
+    method: String,
+    host: Option<String>,
+    target: String,
+    user_agent: Option<String>,
+}
+
+/// Find the enabled canaries a request carries: one indexed `SELECT` without locks, so a
+/// hit costs the caller the same time as a miss with the same number of well-formed
+/// tokens. Recording (row locks, writes, the alert) is [`record_hits`]'s job, and the
+/// listener runs it after answering (see [`Recorder`]).
+pub async fn find(
+    db: &PgPool,
+    settings: &CanarySettings,
+    req: &Request<'_>,
+) -> Result<Option<(Vec<Matched>, HitMeta)>, sqlx::Error> {
     let found = candidates(req.target, req.headers);
     if found.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
     let lookups: Vec<Vec<u8>> = found.iter().map(|(t, _)| settings.lookup(t).to_vec()).collect();
+    let rows: Vec<(Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, lookup FROM canaries WHERE lookup = ANY($1) AND enabled ORDER BY id")
+            .bind(&lookups)
+            .fetch_all(db)
+            .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let matched = rows
+        .into_iter()
+        .map(|(id, lookup)| {
+            let via = found.iter().zip(&lookups).find(|(_, l)| **l == lookup).map_or(Via::Path, |((_, v), _)| *v);
+            Matched { id, via }
+        })
+        .collect();
+    let meta = HitMeta {
+        ip: req.ip,
+        method: req.method.as_str().chars().take(16).collect(),
+        host: clip(req.headers.get("x-forwarded-host").and_then(|v| v.to_str().ok()), 255),
+        target: masked_target(req.target, &found),
+        user_agent: clip(req.headers.get("user-agent").and_then(|v| v.to_str().ok()), 256),
+    };
+    Ok(Some((matched, meta)))
+}
+
+/// Record a hit for every matched canary that is still enabled. Returns how many fired.
+pub async fn record_hits(db: &PgPool, matched: &[Matched], meta: &HitMeta) -> Result<usize, sqlx::Error> {
+    let ids: Vec<Uuid> = matched.iter().map(|m| m.id).collect();
     let mut tx = db.begin().await?;
-    let rows: Vec<(Uuid, String, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, name, kind::text, lookup FROM canaries WHERE lookup = ANY($1) AND enabled ORDER BY id FOR UPDATE",
+    // Re-read under lock: the canary may have been disabled since `find`.
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, name, kind::text FROM canaries WHERE id = ANY($1) AND enabled ORDER BY id FOR UPDATE",
     )
-    .bind(&lookups)
+    .bind(&ids)
     .fetch_all(&mut *tx)
     .await?;
-    let target = masked_target(req.target, &found);
-    let host = clip(req.headers.get("x-forwarded-host").and_then(|v| v.to_str().ok()), 255);
-    let user_agent = clip(req.headers.get("user-agent").and_then(|v| v.to_str().ok()), 256);
-    let method: String = req.method.as_str().chars().take(16).collect();
-    for (id, name, kind, lookup) in &rows {
-        let via = found.iter().zip(&lookups).find(|(_, l)| l == &lookup).map_or(Via::Path, |((_, v), _)| *v);
-        hit(&mut tx, *id, via, req.ip, &method, host.as_deref(), &target, user_agent.as_deref()).await?;
+    for (id, name, kind) in &rows {
+        let via = matched.iter().find(|m| m.id == *id).map_or(Via::Path, |m| m.via);
+        hit(&mut tx, *id, via, meta).await?;
         let context = json!({
-            "canary_id": id, "name": name, "kind": kind, "ip": req.ip, "method": method,
-            "host": host, "path": target, "user_agent": user_agent, "via": via.as_str(),
+            "canary_id": id, "name": name, "kind": kind, "ip": meta.ip, "method": meta.method,
+            "host": meta.host, "path": meta.target, "user_agent": meta.user_agent, "via": via.as_str(),
         });
         sqlx::query(
             "INSERT INTO alerts (rule, severity, dedup_key, context)
@@ -269,7 +319,7 @@ pub async fn record(db: &PgPool, settings: &CanarySettings, req: &Request<'_>) -
         .execute(&mut *tx)
         .await?;
         tracing::warn!(
-            canary_id = %id, canary = %name, kind = %kind, ip = ?req.ip, via = via.as_str(),
+            canary_id = %id, canary = %name, kind = %kind, ip = ?meta.ip, via = via.as_str(),
             "canary token triggered"
         );
     }
@@ -277,17 +327,58 @@ pub async fn record(db: &PgPool, settings: &CanarySettings, req: &Request<'_>) -
     Ok(rows.len())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn hit(
-    tx: &mut Transaction<'_, Postgres>,
-    canary: Uuid,
-    via: Via,
-    ip: Option<IpAddr>,
-    method: &str,
-    host: Option<&str>,
-    target: &str,
-    user_agent: Option<&str>,
-) -> Result<(), sqlx::Error> {
+/// Find and record in one call (no deferral): admin tools and tests.
+pub async fn record(db: &PgPool, settings: &CanarySettings, req: &Request<'_>) -> Result<usize, sqlx::Error> {
+    match find(db, settings, req).await? {
+        Some((matched, meta)) => record_hits(db, &matched, &meta).await,
+        None => Ok(0),
+    }
+}
+
+/// Hits being recorded at once, at most; more are dropped with a warning (the canary's
+/// alert is already open by then, so a flood with one stolen token loses only rows).
+const MAX_PENDING_HITS: u32 = 64;
+
+/// Records canary hits after the listener has answered: a hit's writes (row lock,
+/// counter, hit row, alert) never show in the response time, so timing does not tell a
+/// planted token from a made-up one.
+#[derive(Debug, Clone)]
+pub struct Recorder {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self { permits: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HITS as usize)) }
+    }
+}
+
+impl Recorder {
+    /// Record `matched` in the background; returns `false` when too many are pending.
+    pub fn spawn(&self, db: PgPool, matched: Vec<Matched>, meta: HitMeta) -> bool {
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            let ids: Vec<String> = matched.iter().map(|m| m.id.to_string()).collect();
+            tracing::warn!(canaries = ?ids, "too many canary hits pending; this hit is not recorded");
+            return false;
+        };
+        tokio::spawn(async move {
+            if let Err(e) = record_hits(&db, &matched, &meta).await {
+                tracing::error!(error = %e, "cannot record a canary hit");
+            }
+            drop(permit);
+        });
+        true
+    }
+
+    /// Wait until every pending hit is recorded (shutdown, tests).
+    pub async fn idle(&self) {
+        if let Ok(all) = self.permits.acquire_many(MAX_PENDING_HITS).await {
+            drop(all);
+        }
+    }
+}
+
+async fn hit(tx: &mut Transaction<'_, Postgres>, canary: Uuid, via: Via, meta: &HitMeta) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE canaries SET hit_count = hit_count + 1, last_hit_at = now() WHERE id = $1")
         .bind(canary)
         .execute(&mut **tx)
@@ -307,11 +398,11 @@ async fn hit(
          VALUES ($1, $2::inet, $3, $4, $5, $6, $7)",
     )
     .bind(canary)
-    .bind(ip.map(|i| i.to_string()))
-    .bind(method)
-    .bind(host)
-    .bind(target)
-    .bind(user_agent)
+    .bind(meta.ip.map(|i| i.to_string()))
+    .bind(&meta.method)
+    .bind(&meta.host)
+    .bind(&meta.target)
+    .bind(&meta.user_agent)
     .bind(via.as_str())
     .execute(&mut **tx)
     .await?;

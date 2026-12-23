@@ -40,8 +40,27 @@ fn app_from(state: &AppState, peer: [u8; 4]) -> Router {
     app::router(state.clone(), limits).layer(MockConnectInfo(SocketAddr::from((peer, 40000))))
 }
 
-/// A request as the edge forwards it: `ANY /_canary` with the original target.
-async fn knock(app: &Router, target: &str, headers: &[(&str, &str)], canary_header: bool) -> (StatusCode, String) {
+/// A peer of the server (the edge, or someone else) and the state, to wait for hits that
+/// are recorded after the answer.
+struct Peer {
+    app: Router,
+    state: AppState,
+}
+
+fn edge_from(state: &AppState, peer: [u8; 4]) -> Peer {
+    Peer { app: app_from(state, peer), state: state.clone() }
+}
+
+/// A request as the edge forwards it: `ANY /_canary` with the original target. Returns
+/// once the hit (if any) is recorded.
+async fn knock(peer: &Peer, target: &str, headers: &[(&str, &str)], canary_header: bool) -> (StatusCode, String) {
+    let answer = knock_only(&peer.app, target, headers, canary_header).await;
+    peer.state.canary_recorder.idle().await;
+    answer
+}
+
+/// The answer alone, without waiting for the recording.
+async fn knock_only(app: &Router, target: &str, headers: &[(&str, &str)], canary_header: bool) -> (StatusCode, String) {
     let mut req = Request::builder()
         .method(Method::GET)
         .uri("/_canary")
@@ -92,7 +111,7 @@ async fn url_canary_fires_through_the_edge_only(pool: PgPool) {
     assert_eq!(created["canary"]["secret_id"], Value::Null);
     let id = created["canary"]["id"].as_str().unwrap().to_owned();
     let path = url.trim_start_matches("https://assets.example.com");
-    let edge = app_from(&state, EDGE);
+    let edge = edge_from(&state, EDGE);
 
     // Same answer for a hit and for anything else.
     let miss = knock(&edge, "/images/nothing-here.png", &[], true).await;
@@ -115,7 +134,7 @@ async fn url_canary_fires_through_the_edge_only(pool: PgPool) {
     );
 
     // Not from the edge, or without the canary header: ignored.
-    knock(&app_from(&state, [10, 0, 0, 99]), path, &[], true).await;
+    knock(&edge_from(&state, [10, 0, 0, 99]), path, &[], true).await;
     knock(&edge, path, &[], false).await;
     assert_eq!(hits(&pool, &id).await, (1, 1));
 
@@ -157,7 +176,7 @@ async fn api_key_canary_fires_on_use_and_is_a_registered_secret(pool: PgPool) {
     assert_eq!(created["endpoint"], "https://assets.example.com/v1");
     assert!(created["snippet"].as_str().unwrap().contains(&format!("SERVICE_API_KEY={key}")));
     let id = created["canary"]["id"].as_str().unwrap().to_owned();
-    let edge = app_from(&state, EDGE);
+    let edge = edge_from(&state, EDGE);
 
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x:{key}"));
     for headers in [
@@ -201,7 +220,7 @@ async fn stored_hits_are_bounded_and_roles_apply(pool: PgPool) {
     let created = create(&mut op, "flood", "url").await;
     let id = created["canary"]["id"].as_str().unwrap().to_owned();
     let path = created["value"].as_str().unwrap().trim_start_matches("https://assets.example.com").to_owned();
-    let edge = app_from(&state, EDGE);
+    let edge = edge_from(&state, EDGE);
     for _ in 0..15 {
         knock(&edge, &path, &[], true).await;
     }
@@ -224,7 +243,7 @@ async fn without_configuration_canaries_are_off(pool: PgPool) {
     let r = op.call(Method::POST, "/api/v1/canaries", Some(json!({ "name": "x", "kind": "url" }))).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert!(r.body["detail"].as_str().unwrap().contains("ST_CANARY_KEY"));
-    let (status, _) = knock(&app_from(&state, EDGE), "/s/abcdefghijklmnopqrstuvwxyz", &[], true).await;
+    let (status, _) = knock(&edge_from(&state, EDGE), "/s/abcdefghijklmnopqrstuvwxyz", &[], true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -257,4 +276,32 @@ async fn api_key_canary_home_is_an_allow_rule(pool: PgPool) {
         .call(Method::POST, "/api/v1/canaries", Some(json!({ "name": "bad", "kind": "api_key", "allow_rules": bad })))
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "rules are validated like a secret's: {}", r.body);
+}
+
+/// The listener answers before a hit is written: with the canary's row locked (a slow
+/// write), the answer still comes at once, and the hit lands once the lock is gone. A
+/// hit therefore costs the same time as a miss, and timing does not give the bait away.
+#[sqlx::test(migrator = "st_server::db::MIGRATOR")]
+async fn the_answer_does_not_wait_for_the_recording(pool: PgPool) {
+    let state = canary_state(pool.clone(), true);
+    let mut op = logged_in(&pool, &app_from(&state, ADMIN_NET), "op", Role::Operator).await;
+    let created = create(&mut op, "slow-db", "url").await;
+    let id = created["canary"]["id"].as_str().unwrap().to_owned();
+    let path = created["value"].as_str().unwrap().trim_start_matches("https://assets.example.com").to_owned();
+    let edge = edge_from(&state, EDGE);
+
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM canaries WHERE id = $1::uuid FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(3), knock_only(&edge.app, &path, &[], true))
+        .await
+        .expect("the answer must not wait for the row lock");
+    assert_eq!(answer.0, StatusCode::NOT_FOUND);
+    assert_eq!(hits(&pool, &id).await, (0, 0), "not written yet");
+    blocker.rollback().await.unwrap();
+    state.canary_recorder.idle().await;
+    assert_eq!(hits(&pool, &id).await, (1, 1));
 }

@@ -312,8 +312,9 @@ pub async fn update(
 }
 
 /// `ANY /_canary`: a request that reached the canary listener. Only the edge may send
-/// these (trusted proxy and the canary header); every answer is the same plain 404, so
-/// whoever holds the bait learns nothing from it.
+/// these (trusted proxy and the canary header); every answer is the same plain 404, given
+/// before a hit is recorded, so whoever holds the bait learns nothing from it, not even
+/// from the response time.
 pub async fn hit(
     State(state): State<AppState>,
     FromTrustedProxy(trusted): FromTrustedProxy,
@@ -326,8 +327,13 @@ pub async fn hit(
     if let (true, Some(settings)) = (from_edge, state.canary.as_deref()) {
         let target = canary::original_target(&headers, &uri);
         let req = canary::Request { method: &method, target: &target, headers: &headers, ip: meta.ip };
-        if let Err(e) = canary::record(&state.db, settings, &req).await {
-            tracing::error!(error = %e, "cannot record a canary hit");
+        // Look up only; the writes happen after the answer, so a hit takes as long as a miss.
+        match canary::find(&state.db, settings, &req).await {
+            Ok(Some((matched, hit))) => {
+                state.canary_recorder.spawn(state.db.clone(), matched, hit);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(error = %e, "cannot look up canary tokens"),
         }
     }
     let mut resp = (StatusCode::NOT_FOUND, "Not Found\n").into_response();

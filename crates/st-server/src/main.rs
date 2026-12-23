@@ -110,6 +110,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
         None => None,
     };
+    let recorder = state.canary_recorder.clone();
     let router = app::router_with_web(state, limits, web);
 
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
@@ -119,6 +120,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    // Canary hits answered but not yet written.
+    if tokio::time::timeout(std::time::Duration::from_secs(10), recorder.idle()).await.is_err() {
+        tracing::warn!("shut down with canary hits still being recorded");
+    }
     tracing::info!("shut down");
     Ok(())
 }

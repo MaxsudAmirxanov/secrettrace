@@ -44,6 +44,8 @@ pub struct AppState {
     pub ingest: Arc<IngestLimiter>,
     /// Canary tokens; `None` when not configured.
     pub canary: Option<Arc<CanarySettings>>,
+    /// Records canary hits after the listener has answered.
+    pub canary_recorder: crate::canary::Recorder,
     /// The installation's digest salt, read from the database on first use (it never
     /// changes after `migrate`).
     /// Read it through [`AppState::digest_salt`].
@@ -61,6 +63,7 @@ impl AppState {
             limiters: Arc::new(AuthLimiters::default()),
             ingest: Arc::new(IngestLimiter::default()),
             canary: None,
+            canary_recorder: crate::canary::Recorder::default(),
             salt_cache: Arc::default(),
         }
     }

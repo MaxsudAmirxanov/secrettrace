@@ -131,6 +131,8 @@ pub fn router_with_web(state: AppState, limits: HttpLimits, web: Option<Arc<WebA
         .route("/secrets", get(routes::secrets::list).post(routes::secrets::create))
         .route("/secrets/{id}", get(routes::secrets::get).patch(routes::secrets::update))
         .route("/secrets/{id}/locations", get(routes::secrets::locations))
+        .route("/alerts", get(routes::alerts::list))
+        .route("/alerts/{id}", get(routes::alerts::get).patch(routes::alerts::update))
         .route("/canaries", get(routes::canaries::list).post(routes::canaries::create))
         .route("/canaries/{id}", get(routes::canaries::get).patch(routes::canaries::update))
         .route("/sources", get(routes::sources::list).post(routes::sources::create))

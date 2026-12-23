@@ -15,6 +15,7 @@ pub mod ingest;
 pub mod installation;
 pub mod logging;
 pub mod model;
+pub mod notify;
 pub mod openapi;
 pub mod pagination;
 pub mod policy;

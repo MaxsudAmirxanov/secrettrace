@@ -26,6 +26,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Postgres, Row as _, Transaction};
 use st_core::Digest;
 use utoipa::ToSchema;
@@ -885,7 +886,7 @@ async fn upsert_locations(
              environment = EXCLUDED.environment,
              last_seen = now(),
              last_job_id = EXCLUDED.last_job_id
-         RETURNING (xmax = 0) AS inserted, is_allowed",
+         RETURNING (xmax = 0) AS inserted, is_allowed, id, secret_id, locator_key",
     )
     .bind(&ids)
     .bind(&keys)
@@ -900,16 +901,85 @@ async fn upsert_locations(
     .bind(job.id)
     .fetch_all(&mut **tx)
     .await?;
+    let mut fresh = Vec::new();
     for row in rows {
-        if row.try_get::<bool, _>("inserted")? {
+        let inserted = row.try_get::<bool, _>("inserted")?;
+        if inserted {
             out.new_locations += 1;
         } else {
             out.updated_locations += 1;
         }
         if !row.try_get::<bool, _>("is_allowed")? {
             out.violations += 1;
+            if inserted {
+                note_new_violation(&mut fresh, &row, pending)?;
+            }
         }
     }
+    raise_violation_alerts(tx, job, &fresh).await
+}
+
+/// New violations per secret: (secret, first new location, its path, count).
+type NewViolations = Vec<(Uuid, Uuid, String, i32)>;
+
+fn note_new_violation(fresh: &mut NewViolations, row: &PgRow, pending: &[Pending]) -> Result<(), sqlx::Error> {
+    let secret_id: Uuid = row.try_get("secret_id")?;
+    if let Some(f) = fresh.iter_mut().find(|f| f.0 == secret_id) {
+        f.3 += 1;
+        return Ok(());
+    }
+    let key: Vec<u8> = row.try_get("locator_key")?;
+    let path = pending
+        .iter()
+        .find(|p| p.secret_id == secret_id && p.key.as_slice() == key.as_slice())
+        .map(|p| p.path.clone())
+        .unwrap_or_default();
+    fresh.push((secret_id, row.try_get("id")?, path, 1));
+    Ok(())
+}
+
+/// One open `secret.violation` alert per secret, bumped by every new violating location:
+/// `critical` for a canary's key (bait found outside its home), `high` otherwise. The
+/// context holds the place (source, URI, path), never a value or digest.
+async fn raise_violation_alerts(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &Job,
+    fresh: &NewViolations,
+) -> Result<(), ApiError> {
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let secret_ids: Vec<Uuid> = fresh.iter().map(|f| f.0).collect();
+    let location_ids: Vec<Uuid> = fresh.iter().map(|f| f.1).collect();
+    let paths: Vec<String> = fresh.iter().map(|f| f.2.chars().take(512).collect()).collect();
+    let counts: Vec<i32> = fresh.iter().map(|f| f.3).collect();
+    sqlx::query(
+        "INSERT INTO alerts (rule, severity, secret_id, location_id, dedup_key, context, occurrences)
+         SELECT 'secret.violation',
+                CASE WHEN EXISTS (SELECT 1 FROM canaries c WHERE c.secret_id = s.id)
+                     THEN 'critical' ELSE 'high' END::alert_sev,
+                s.id, v.location_id, 'violation:' || s.id,
+                jsonb_build_object('secret_id', s.id, 'secret', s.name, 'owner', s.owner,
+                                   'source_type', $5::source_type::text, 'uri', $6::text, 'environment', $7::text,
+                                   'path', v.path, 'new_locations', v.n, 'scan_job_id', $8::uuid),
+                v.n
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::int4[]) AS v(secret_id, location_id, path, n)
+         JOIN secrets s ON s.id = v.secret_id
+         ORDER BY s.id
+         ON CONFLICT (dedup_key) WHERE status IN ('open', 'acknowledged')
+         DO UPDATE SET occurrences = alerts.occurrences + EXCLUDED.occurrences,
+                       location_id = EXCLUDED.location_id, context = EXCLUDED.context, updated_at = now()",
+    )
+    .bind(&secret_ids)
+    .bind(&location_ids)
+    .bind(&paths)
+    .bind(&counts)
+    .bind(job.source_type)
+    .bind(&job.uri)
+    .bind(&job.environment)
+    .bind(job.id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
